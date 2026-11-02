@@ -44,6 +44,7 @@ def test_wait_endpoint_arms_then_waits():
         deep_profiling=True,
         areas=None,
         record=False,
+        fresh=False,
     )
     wait.assert_called_once_with(3.0)
 
@@ -149,4 +150,4 @@ def test_disarm_endpoint_forwards_stop_and_discard():
         )
 
     assert response.json["status"] == 1
-    disarm.assert_called_once_with(stop=True, discard=True)
+    disarm.assert_called_once_with(stop=True, discard=True, idle_only=False)

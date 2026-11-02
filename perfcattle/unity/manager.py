@@ -286,6 +286,19 @@ class UnityCapture(object):
                 self.ignored_options = []
                 self.recording = False
                 self.staging_dir = self._new_staging_dir()
+                if not self._target_running(deviceId, pkgName, pid):
+                    # Protocol 模式连的是设备上的 Unity PlayerConnection 端口，
+                    # 谁在听就连谁；目标应用没跑时宁可明确失败，也不要悄悄连到
+                    # 别的进程上去。
+                    self.last_error = (
+                        "目标应用未运行：{}（请先启动游戏，确认是 Development Build）".format(pkgName)
+                    )
+                    if self.staging_dir and os.path.isdir(self.staging_dir):
+                        shutil.rmtree(self.staging_dir, ignore_errors=True)
+                    self.staging_dir = None
+                    if not quiet:
+                        logger.info("[Unity] {}".format(self.last_error))
+                    return {"status": 1, "available": False, "msg": self.last_error}
                 helper = HelperBackend(
                     deviceId, pkgName, pid, self.device_dir, self.staging_dir
                 )
@@ -295,6 +308,9 @@ class UnityCapture(object):
                         deep_profiling=deep_profiling, areas=areas
                     )
                     self.started_at = time.time()
+                    cancelled = self._attach_cancelled(owner, helper)
+                    if cancelled:
+                        return cancelled
                     result = self._adopt(helper, info, owner=owner)
                 except Exception as e:
                     helper_error = str(e)
@@ -314,6 +330,9 @@ class UnityCapture(object):
                             deep_profiling=deep_profiling, areas=areas
                         )
                         self.started_at = time.time()
+                        cancelled = self._attach_cancelled(owner, protocol)
+                        if cancelled:
+                            return cancelled
                         result = self._adopt(protocol, info, owner=owner)
                     except Exception as e:
                         try:
@@ -513,9 +532,12 @@ class UnityCapture(object):
             result["files"] = self.files
             if (
                 discard
+                and not self.files
                 and self.staging_dir
                 and os.path.basename(self.staging_dir) != "unity_capture"
             ):
+                # 只有什么都没抓到的暂存目录才删掉；已经写进文件的会话
+                # （例如录制中途离开页面）保留数据，缺的只是报告那一步。
                 shutil.rmtree(self.staging_dir, ignore_errors=True)
                 self.staging_dir = None
             return result
@@ -555,6 +577,54 @@ class UnityCapture(object):
     def _target_key(self, deviceId, pkgName, pid):
         return (deviceId, pkgName, pid)
 
+    def _attach_cancelled(self, owner, backend):
+        """attach 完成后发现它所属的自动连接早已被取消时，收尾并返回结果。
+
+        ``disarm`` 只能关掉已经存在的会话；如果设备正好在握手，取消会漏过去，
+        留下一个没人使用、却仍然占着 PlayerConnection 的会话。这里在采纳
+        会话之前再核对一次 generation。
+        """
+        if owner is None or owner == self._auto_generation:
+            return None
+        try:
+            backend.close()
+        except Exception:
+            pass
+        self.available = False
+        self.mode = None
+        self.backend = None
+        self._session_owner = None
+        self._connected.clear()
+        self._clear_stats_refs()
+        self.recording = False
+        if self.staging_dir and not self.files and os.path.isdir(self.staging_dir):
+            shutil.rmtree(self.staging_dir, ignore_errors=True)
+        self.staging_dir = None
+        logger.debug("[Unity] attach finished after disarm; session dropped")
+        return {"status": 1, "available": False, "msg": "unity connect cancelled"}
+
+    def _target_running(self, deviceId, pkgName, pid=None):
+        """目标应用是否在运行。
+
+        用 ``ps -A -o PID,NAME`` 判断；读不到进程表（部分机型 ps 参数不同）时
+        返回 True，把结论交给后面的 attach 自己去报错，避免误拦。
+        """
+        if not pkgName:
+            return True
+        from perfcattle.core.adb_client import adb
+        from perfcattle.collector.base import adb_read_optional
+
+        try:
+            table = adb_read_optional(
+                adb, cmd="ps -A -o PID,NAME", deviceId=deviceId, timeout=5
+            ) or ""
+        except Exception as e:
+            logger.debug("[Unity] cannot read process table: {}".format(e))
+            return True
+        if not table.strip():
+            return True
+        return pkgName in table
+
     def _cancel_auto(self):
         """停止后台轮询；不触碰正在进行的 Unity 会话。"""
         self._auto_generation += 1
@@ -565,8 +635,21 @@ class UnityCapture(object):
         if event is not None:
             event.set()
 
+    def release_idle_session(self):
+        """关闭只用于面板的 Unity 会话（没在录制时）。
+
+        PlayerConnection 只有一个槽位：上一次离开页面时残留的空闲会话会
+        占住它，导致下次进来一直握手超时。正在录制的会话不在这里动，
+        避免把别的页面正在跑的报告采集停掉。
+        """
+        with self.lock:
+            if not self.available or self.recording:
+                return self.status()
+        logger.info("[Unity] releasing idle session before reconnecting")
+        return self.stop(discard=True)
+
     def arm(self, deviceId, pkgName, pid=None, deep_profiling=False, areas=None,
-            record=False):
+            record=False, fresh=False):
         """在勾选 Unity Profiler 后立即尝试连接，并持续轮询。
 
         轮询只在尚未连接时运行；连接成功或调用 ``disarm`` 后自动退出。
@@ -574,6 +657,7 @@ class UnityCapture(object):
 
         ``record=False`` 是默认行为：连上只给实时面板提供数据；在录制
         过程中打开开关时传 ``record=True``，连接成功即开始写入报告。
+        ``fresh=True`` 表示这是用户主动发起的连接，先释放上一次的空闲会话。
         """
         if not deviceId or not pkgName:
             return {
@@ -588,6 +672,11 @@ class UnityCapture(object):
             "areas": list(areas) if areas is not None else None,
             "record": bool(record),
         }
+        if fresh:
+            # 用户主动发起的连接：先把上一次只用于面板的空闲会话关掉。
+            # Unity 的 PlayerConnection 只有一个槽位，留着旧会话会让新连接
+            # 一直握手超时；正在录制（别的页面在用）的会话不动。
+            self.release_idle_session()
         with self.lock:
             same_target = (
                 self.available
@@ -685,14 +774,20 @@ class UnityCapture(object):
                 return
             delay = min(self.AUTO_CONNECT_MAX_INTERVAL, delay + 1.0)
 
-    def disarm(self, stop=False, discard=False):
-        """取消自动轮询；``stop=True`` 时同时关闭当前 Unity 会话。"""
+    def disarm(self, stop=False, discard=False, idle_only=False):
+        """取消自动轮询；``stop=True`` 时同时关闭当前 Unity 会话。
+
+        ``idle_only=True`` 只关闭没在录制（只给面板供数）的会话：离开页面
+        时用它释放连接最合适，不会误停别的页面正在跑的报告采集。
+        """
         self._cancel_auto()
         self._auto_thread = None
         with self.lock:
-            if stop and self.available:
-                return self.stop(discard=discard)
-        return self.status()
+            if not (stop and self.available):
+                return self.status()
+            if idle_only and self.recording:
+                return self.status()
+        return self.stop(discard=discard)
 
     def wait_connected(self, timeout=15.0):
         """等待 Unity 连接；超时返回最近一次失败原因。"""
@@ -700,11 +795,17 @@ class UnityCapture(object):
             timeout = float(timeout)
         except (TypeError, ValueError):
             timeout = 15.0
-        timeout = max(0.0, min(timeout, 60.0))
+        timeout = max(0.0, min(timeout, 120.0))
         deadline = time.time() + timeout
+        # 重试会不断清空 last_error，等待结束时可能正好在两次尝试之间。
+        # 单独记住这期间出现过的最后一个具体原因，别让用户只看到兜底文案。
+        last_reason = None
         while True:
             if self.available:
                 return self.status()
+            reason = self.last_error
+            if reason:
+                last_reason = reason
             remaining = deadline - time.time()
             if remaining <= 0:
                 break
@@ -714,7 +815,7 @@ class UnityCapture(object):
         result["available"] = False
         result["status"] = 1
         if not result.get("msg"):
-            result["msg"] = "unity is not connected"
+            result["msg"] = last_reason or self.last_error or "unity is not connected"
         return result
 
     def finalize(self):

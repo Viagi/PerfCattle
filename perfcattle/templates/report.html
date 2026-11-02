@@ -245,7 +245,21 @@
     $(document).ready(function() {
         checkboxHandle()
         updateSelectionActions()
+        releaseIdleUnitySession()
     });
+
+    // 报告页不需要实时 Unity 面板：兜底释放上一页残留的空闲会话（离开采集页
+    // 时 pagehide 已经发过一次，这里防浏览器丢弃信标）。idle_only 保证不会
+    // 停掉其它页面正在进行的录制。
+    function releaseIdleUnitySession(){
+        $.ajax({
+            url: "/apm/unity/disarm",
+            type: "GET",
+            async: true,
+            cache: false,
+            data: {stop: 1, discard: 1, idle_only: 1}
+        });
+    }
 
     function play(scene){
         var url = '/apm/video/' + encodeURIComponent(scene);

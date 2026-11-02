@@ -122,7 +122,7 @@ def unityArm():
     if error:
         return error
     try:
-        return unity_capture.arm(**params)
+        return unity_capture.arm(fresh=_bool_arg("fresh", False), **params)
     except Exception as e:
         logger.exception(e)
         return {
@@ -140,6 +140,7 @@ def unityDisarm():
         return unity_capture.disarm(
             stop=_bool_arg("stop", False),
             discard=_bool_arg("discard", False),
+            idle_only=_bool_arg("idle_only", False),
         )
     except Exception as e:
         logger.exception(e)
@@ -158,7 +159,7 @@ def unityWait():
     except (TypeError, ValueError):
         timeout = 15.0
     try:
-        unity_capture.arm(**params)
+        unity_capture.arm(fresh=_bool_arg("fresh", False), **params)
         return unity_capture.wait_connected(timeout)
     except Exception as e:
         logger.exception(e)

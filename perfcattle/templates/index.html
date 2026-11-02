@@ -668,7 +668,10 @@ PerfCattle - Application Performance Monitoring
         $('#run-duration').val(!isNaN(minutes) && minutes > 0 ? minutes : '');
     });
 
-    var cores_num = cpucoreNum();
+    // 核心数只用来给每核曲线起名字，必须在选完设备后再问一次；这里先留空，
+    // 等 /device/cpucore 回来再填。绝不可以用同步 XHR：这条请求背后是 adb，
+    // 慢起来会把整个页面（主线程）冻住几十秒。
+    var cores_num = null;
 
     function ruteCheck(){
         if(['Android','iOS'].indexOf(platform) === -1 || platform && ['cn','en'].indexOf(lan) === -1 && lan){
@@ -676,18 +679,22 @@ PerfCattle - Application Performance Monitoring
         }
     }
 
-    function cpucoreNum(){
-        var num ;
+    function refreshCpuCoreCount(){
         $.ajax({
             url: Host + "/device/cpucore",
             type: "GET",
-            async: false,
+            async: true,
             cache: false,
+            timeout: 10000,
             success: function (data) {
-                num =  data['num']
+                if(data && data['num'] > 0){
+                    cores_num = data['num'];
+                }
+            },
+            error: function(error){
+                console.log(error);
             }
         });
-        return num
     }
 
     var apmSelectionCache = {};
@@ -873,12 +880,15 @@ PerfCattle - Application Performance Monitoring
         apmSelectionCache = cache || {};
     }
 
-    function loadApmSelectionCache(){
+    function loadApmSelectionCache(done){
+        // 异步加载：设备列表要等它回来才能挑上次选中的设备，所以用回调串起来，
+        // 不用同步 XHR 阻塞主线程。
         $.ajax({
             url: Host + "/apm/selection",
             type: "GET",
-            async: false,
+            async: true,
             cache: false,
+            timeout: 10000,
             success: function (data) {
                 if(data['status'] == 1){
                     saveApmSelectionCache(data['cache'] || {});
@@ -887,6 +897,11 @@ PerfCattle - Application Performance Monitoring
             error: function(error){
                 console.log(error);
                 saveApmSelectionCache({});
+            },
+            complete: function(){
+                if(typeof done === 'function'){
+                    done();
+                }
             }
         });
     }
@@ -1423,7 +1438,11 @@ PerfCattle - Application Performance Monitoring
 
     function initializeEnv(){
         if(platform == 'iOS' && PerfCattleIOSProcesses.isLocked()) return;
-        loadApmSelectionCache();
+        // 先拿到选择缓存，再拉设备列表；缓存决定初始化时选中哪台设备/哪个包。
+        loadApmSelectionCache(refreshDeviceInfo);
+    }
+
+    function refreshDeviceInfo(){
         $.ajax({
             url: Host + "/device/info?platform="+platform,
             type: "GET",
@@ -1465,6 +1484,14 @@ PerfCattle - Application Performance Monitoring
                     $('#wifiadr').text(data['device_detail']['wifiadr']);
                     $('#cpu_cores').text(data['device_detail']['cpu_cores']);
                     $('#physical_size').text(data['device_detail']['physical_size']);
+                    // 每核曲线的条数直接用手边这个值，省掉一次额外的 adb 调用；
+                    // 拿不到时再去问 /device/cpucore。
+                    var detectedCores = parseInt(data['device_detail']['cpu_cores'], 10);
+                    if(!isNaN(detectedCores) && detectedCores > 0){
+                        cores_num = detectedCores;
+                    }else{
+                        refreshCpuCoreCount();
+                    }
                     var cachedSelection = getApmSelection();
                     var firstDevice = data['devices'].length > 0 ? data['devices'][0].trim() : '';
                     var selectedDevice = hasSelectOption('.select-device', cachedSelection.device) ? cachedSelection.device : firstDevice;
@@ -1673,14 +1700,23 @@ PerfCattle - Application Performance Monitoring
             },
             success: function (data) {
                 if(stop == false){
-                    console.log(data)
                     if(data['status'] == 1){
                         try {
                             var series= gpu_chart.series[0];
                             var x = realtimePointTime(),
                             y = data['gpu'];
                             addRealtimePoint(series, x, y, true);
-                            scheduleMetric('gpu', function(){ getGpu(pkgname, device); }, 1000);
+                            // null 表示这台机器读不到 GPU 占用率（节点无权限/不存在）。
+                            // 画成缺口而不是 0，并在标题上说明，避免把“读不到”当成“GPU 闲”。
+                            var unsupported = (y === null || y === undefined);
+                            if(unsupported !== gpuUnavailable){
+                                gpuUnavailable = unsupported;
+                                setGpuChartUnavailable(unsupported);
+                                if(unsupported && data['msg']){
+                                    console.warn('[GPU] ' + data['msg']);
+                                }
+                            }
+                            scheduleMetric('gpu', function(){ getGpu(pkgname, device); }, unsupported ? 5000 : 1000);
                         }catch (e) {}
                     }else{
                         SwalOperationError(data['msg'], 2000);
@@ -1692,6 +1728,14 @@ PerfCattle - Application Performance Monitoring
                 console.log(error);
             }
         });
+    }
+
+    function setGpuChartUnavailable(unavailable){
+        if(!gpu_chart || typeof gpu_chart.setTitle !== 'function'){
+            return;
+        }
+        var base = uiText('GPU 使用率 (%)', 'GPU Usage (%)');
+        gpu_chart.setTitle({text: unavailable ? base + uiText(' · 不可用', ' · unavailable') : base});
     }
 
     function getGpuStats(pkgname,device){
@@ -2505,26 +2549,28 @@ PerfCattle - Application Performance Monitoring
         }];
     }
 
-    var seriesCpuCore = new Array()
-
-    initCpuCoresSeries().forEach(element => {
-        seriesCpuCore.push({
-            name : element,
-            pointInterval: 120 * 1000,
-            data : (function () {
-                var data = [], time = (new Date()).getTime(), i;
-                for (i = -999; i <= 0; i += 1) {
-                    data.push([
-                        time + i * 1000,
-                        Math.round(0)
-                    ]);
-                }
-                return data;
-            }())
-        })
-    })
-
-    console.log(seriesCpuCore)
+    // 每核曲线的条数取决于设备核心数，而核心数现在是异步拿到的，所以这里必须
+    // 在真正建图时（每次点 Start）再生成，不能在脚本解析时就定死。
+    function buildCpuCoreSeries(){
+        var built = [];
+        initCpuCoresSeries().forEach(function (element) {
+            built.push({
+                name : element,
+                pointInterval: 120 * 1000,
+                data : (function () {
+                    var data = [], time = (new Date()).getTime(), i;
+                    for (i = -999; i <= 0; i += 1) {
+                        data.push([
+                            time + i * 1000,
+                            Math.round(0)
+                        ]);
+                    }
+                    return data;
+                }())
+            });
+        });
+        return built;
+    }
 
     var seriesNet = [{
         name : uiText('发送', 'send'),
@@ -3088,7 +3134,7 @@ PerfCattle - Application Performance Monitoring
                 yAxis = yAxis_plot;
                 break;
             case 'cpu_core':
-                seriesFinal = seriesCpuCore;
+                seriesFinal = buildCpuCoreSeries();
                 legend = true;
                 yAxis = yAxis_plot;
                 break;    
@@ -3316,6 +3362,7 @@ PerfCattle - Application Performance Monitoring
     var fps_chart = fpsInitialize();
     var battery_chart = batteryInitialize();
     var gpu_chart = gpuInitialize()
+    var gpuUnavailable = false;
     var gpu_stats_chart = gpuStatsInitialize();
     var disk_chart = diskInitialize()
     var thermal_chart = thermalInitialize()
@@ -3362,7 +3409,7 @@ PerfCattle - Application Performance Monitoring
                 legend = true;
                 break;
             case 'cpu_core':
-                seriesFinal = seriesCpuCore;
+                seriesFinal = buildCpuCoreSeries();
                 yAxis = yAxis_plot;
                 legend = true;
                 break;    
@@ -3474,6 +3521,7 @@ PerfCattle - Application Performance Monitoring
         var gpu_checkbox = $('#gpu_checkbox').is(':checked');
         if(gpu_checkbox){
             gpuInitialize();
+            gpuUnavailable = false;
             gpu_chart = collectPers(device,pkgname,'gpu',uiText('GPU 使用率 (%)', 'GPU Usage (%)'),function(){ getGpu(pkgname,device); });
         }
     }
@@ -4155,7 +4203,10 @@ PerfCattle - Application Performance Monitoring
         return payload;
     }
 
-    var UNITY_CONNECT_TIMEOUT = 15;
+    // 一次 Unity attach 的耗时上限：adb 找端口(≤8s) + forward(≤10s) + 5s 握手，
+    // 失败重试还要再来一轮。窗口必须大于单次尝试，否则会在还没拿到真正原因时
+    // 就超时，只剩一句 "unity is not connected"。
+    var UNITY_CONNECT_TIMEOUT = 45;
 
     function initUnitySwitch(){
         $('#unity-switch').on('change', function(){
@@ -4163,7 +4214,7 @@ PerfCattle - Application Performance Monitoring
                 showUnityPanelIdle();
                 unityRunning = false;
                 startUnityStats(apmRunning);
-                armUnityAutoConnect();
+                armUnityAutoConnect(true);
             }else{
                 unityStatsActive = false;
                 unityRecording = false;
@@ -4176,11 +4227,11 @@ PerfCattle - Application Performance Monitoring
         if(platform === 'Android' && $('#unity-switch').is(':checked')){
             showUnityPanelIdle();
             startUnityStats(false);
-            armUnityAutoConnect();
+            armUnityAutoConnect(true);
         }
     }
 
-    function armUnityAutoConnect(){
+    function armUnityAutoConnect(force){
         if(platform !== 'Android' || !$('#unity-switch').is(':checked')){
             return;
         }
@@ -4192,6 +4243,9 @@ PerfCattle - Application Performance Monitoring
         var payload = unityPayload(device, pkgname);
         // 录制过程中打开开关时，连上即开始写报告；否则只刷新面板。
         payload.record = apmRunning ? 1 : 0;
+        // 用户主动连接（打开开关、进页面、点 Start）时先释放上一次的空闲会话，
+        // 避免 Unity 的单一连接槽被占着。
+        payload.fresh = force ? 1 : 0;
         $.ajax({
             url: Host + "/apm/unity/arm",
             type: "GET",
@@ -4223,13 +4277,12 @@ PerfCattle - Application Performance Monitoring
         });
     }
 
-    // 离开页面时关闭仅用于“等待连接”的 Unity 会话，避免后台持续采集。
-    $(window).on('pagehide', function(event){
-        if(platform !== 'Android' || apmRunning || !$('#unity-switch').is(':checked')){
+    // 离开页面时主动断开 Unity：PlayerConnection 只有一个槽位，残留的空闲会话
+    // 会让下次进来一直握手超时。这里一律释放；服务端只删“没抓到任何数据”的
+    // 暂存目录，录制中离开也不会丢掉已采集的文件。
+    $(window).on('pagehide', function(){
+        if(platform !== 'Android'){
             return;
-        }
-        if(event.originalEvent && event.originalEvent.persisted){
-            return; // page is entering bfcache, keep the connection
         }
         try {
             var data = new FormData();
@@ -4237,35 +4290,56 @@ PerfCattle - Application Performance Monitoring
             data.append('discard', '1');
             if(navigator.sendBeacon){
                 navigator.sendBeacon(Host + "/apm/unity/disarm", data);
+            }else{
+                disarmUnityAutoConnect(true, true);
             }
         } catch (e) {
             // ignore unload-time errors
         }
     });
 
-    function unityConnectFailure(data){
+    // 从 bfcache 回来时页面里的定时器和 Unity 会话都已经失效，把界面恢复到
+    // “未开始”状态并重新连一次，避免看起来还连着实际连不上。
+    $(window).on('pageshow', function(event){
+        if(platform !== 'Android'){
+            return;
+        }
+        if(!event.originalEvent || !event.originalEvent.persisted){
+            return;
+        }
+        resetRunState();
+        if($('#unity-switch').is(':checked')){
+            showUnityPanelIdle();
+            unityRunning = false;
+            startUnityStats(false);
+            armUnityAutoConnect(true);
+        }
+    });
+
+    // Unity 连不上时不再取消整次采集：系统指标照常记录，只是没有 Unity 数据。
+    function unityConnectSkipped(data){
         var reason = (data && data['msg']) || uiText('未知原因', 'unknown reason');
         var escaped = $('<div>').text(reason).html();
         Swal.fire({
-            icon: 'error',
+            icon: 'warning',
             title: 'Unity Profiler',
             html: uiText(
-                'Unity 连接失败，已取消本次采集。<br><br><b>原因：</b>' + escaped
-                + '<br><br>请确认游戏已启动且为 Development Build，并已集成 PerfCattle 采集脚本；'
-                + 'Unity 2022.2+ 也可直接使用 Protocol 模式。',
-                'Unity connection failed; monitoring was not started.<br><br><b>Reason:</b> ' + escaped
-                + '<br><br>Make sure the game is running as a Development Build with the PerfCattle '
-                + 'capture script integrated; Unity 2022.2+ can also use Protocol mode.'
+                'Unity 未连接，本次采集不含 Unity 数据，其余指标照常记录。<br><br><b>原因：</b>' + escaped,
+                'Unity is not connected; this capture records system metrics only.'
+                + '<br><br><b>Reason:</b> ' + escaped
             ),
             showCloseButton: true,
             showConfirmButton: false,
-            allowOutsideClick: () => true
+            allowOutsideClick: () => true,
+            timer: 12000
         });
     }
 
     function ensureUnityConnected(device, pkgname, token, done){
         var payload = unityPayload(device, pkgname);
         payload.timeout = UNITY_CONNECT_TIMEOUT;
+        // 点 Start 是明确的一次新连接：先释放上一次的空闲会话再等。
+        payload.fresh = 1;
         SwalLoading('Unity Profiler', uiText(
             '正在等待 Unity 连接，最长 ' + UNITY_CONNECT_TIMEOUT + ' 秒…',
             'Waiting for Unity to connect (up to ' + UNITY_CONNECT_TIMEOUT + 's)...'
@@ -4276,17 +4350,20 @@ PerfCattle - Application Performance Monitoring
             async: true,
             cache: false,
             data: payload,
-            timeout: (UNITY_CONNECT_TIMEOUT + 10) * 1000,
+            timeout: (UNITY_CONNECT_TIMEOUT + 15) * 1000,
             success: function (data) {
                 swal.close();
                 if(token !== apmStartToken){
                     return;
                 }
                 if(!data || !data['available']){
-                    resetRunState();
                     unityRunning = false;
                     $('#unity-snapshot').removeClass('bg-blue').addClass('bg-secondary');
-                    unityConnectFailure(data);
+                    unityConnectSkipped(data);
+                    if(stop){
+                        return;
+                    }
+                    done();
                     return;
                 }
                 unityRunning = true;
@@ -4301,10 +4378,15 @@ PerfCattle - Application Performance Monitoring
                 if(token !== apmStartToken){
                     return;
                 }
-                resetRunState();
-                unityConnectFailure({
+                unityRunning = false;
+                $('#unity-snapshot').removeClass('bg-blue').addClass('bg-secondary');
+                unityConnectSkipped({
                     msg: uiText('等待 Unity 连接超时', 'Timed out waiting for Unity')
                 });
+                if(stop){
+                    return;
+                }
+                done();
             }
         });
     }
