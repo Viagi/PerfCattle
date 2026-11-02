@@ -1,26 +1,35 @@
 # -*- coding: utf-8 -*-
 """测试报告打包导出。
 
+ZIP 内固定有一层与包同名的根目录，解压时不会把文件散落到当前目录，
+用户不需要先手动新建文件夹：
+
 单报告导出（``/apm/export/report``）把性能数据、报告元信息和 Unity 采集
 文件打进一个 ZIP，并附带一份按包内实际文件生成的说明文档：
 
     <scene>_export.zip
-        EXPORT_README.txt           说明文档（文件清单、打开方式、JSON 结构）
-        <scene>.xls                 性能数据（保持原有格式）
-        result.json                 报告元信息
-        unity/profiler.raw          Unity Profiler 原始二进制流
-        unity/profiler.json         Unity Profiler 离线 JSON（不依赖 Unity）
-        unity/memory_*.snapshot     Memory Profiler 快照（二进制）
-        unity/meta.json             Unity 采集元信息
+        <scene>_export/
+            EXPORT_README.txt       说明文档（文件清单、打开方式、JSON 结构）
+            <scene>.xls             性能数据（保持原有格式）
+            result.json             报告元信息
+            manifest.json           包内清单（路径相对 ZIP 根）
+            unity/profiler.raw      Unity Profiler 原始二进制流
+            unity/profiler.json     Unity Profiler 离线 JSON（不依赖 Unity）
+            unity/memory_*.snapshot Memory Profiler 快照（二进制）
+            unity/meta.json         Unity 采集元信息
 
 对比导出（``/apm/export/compare``）在此基础上生成一份对比汇总，并把每份
 报告的导出内容放在 ``scenes/<scene>/`` 下，便于离线查看和二次分析：
 
     compare_<app>_<time>.zip
-        README.txt                  说明文档（逐项列出包内所有文件）
-        compare.xls                 对比汇总（指标为行，报告为列）
-        compare.json                对比汇总的机器可读版本
-        scenes/<scene>/...          每份报告的单报告导出内容
+        compare_<app>_<time>/
+            README.txt              说明文档（逐项列出包内所有文件）
+            compare.xls             对比汇总（指标为行，报告为列）
+            compare.json            对比汇总的机器可读版本
+            scenes/<scene>/...      每份报告的单报告导出内容
+
+原始采集日志（``*.log`` 与 ``apm_session.json``，1 秒采样）不再打入导出包，
+只保留逐帧的 Unity 数据与各报告的汇总文件。
 
 没有 Unity 产物的单报告仍然只返回 Excel，保持旧行为。
 """
@@ -61,6 +70,9 @@ README = """PerfCattle 测试报告导出包
 场景：{scene}
 生成时间：{generated_at}
 
+ZIP 内所有文件都位于 {root} 下，直接解压即可，不会散落到当前目录；
+下文路径均相对该目录。
+
 本包由 PerfCattle 测试报告页的“导出”生成，包含性能数据、报告元信息和
 Unity 采集文件。下面按包内实际文件逐一说明。
 
@@ -95,6 +107,9 @@ App：{app}
 平台：{platform}
 对比报告：{scenes}
 生成时间：{generated_at}
+
+ZIP 内所有文件都位于 {root} 下，直接解压即可，不会散落到当前目录；
+下文路径均相对该目录。
 
 本包由 PerfCattle 对比分析页的“导出对比报告”生成。下面按包内实际文件
 逐一说明，每个 scenes/<scene>/ 目录对应一份报告的完整内容。
@@ -392,13 +407,6 @@ class ReportPackageExporter(object):
         result_json = os.path.join(scene_dir, "result.json")
         if os.path.isfile(result_json):
             members.append(result_json)
-        # Include raw APM logs and the session metadata so the bundle can be
-        # re-audited independently of the aggregate Excel/JSON summaries.
-        for name in sorted(os.listdir(scene_dir)):
-            if not os.path.isfile(os.path.join(scene_dir, name)):
-                continue
-            if name == "apm_session.json" or name.lower().endswith(".log"):
-                members.append(os.path.join(scene_dir, name))
         members.extend(json_files)
         if os.path.isfile(meta_path):
             members.append(meta_path)
@@ -455,40 +463,38 @@ class ReportPackageExporter(object):
         options = _unity_options(max_frames, top_markers, slow_frames)
         scene_dir = collected["scene_dir"]
         zip_path = os.path.join(scene_dir, "{}_export.zip".format(scene))
+        # 根目录与 ZIP 同名，解压后自带一层文件夹。
+        root = os.path.splitext(os.path.basename(zip_path))[0]
+        prefix = root + "/"
         tmp_path = zip_path + ".tmp"
         generated_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         entries = []
+        manifest_files = []
         for path in collected["members"]:
             if not os.path.isfile(path):
                 continue
-            arcname = os.path.relpath(path, scene_dir).replace(os.sep, "/")
-            entries.append((arcname, os.path.getsize(path)))
+            relative = os.path.relpath(path, scene_dir).replace(os.sep, "/")
+            size = os.path.getsize(path)
+            # 说明文档按“相对本说明所在目录”列路径，避免满屏重复前缀。
+            entries.append((relative, size))
+            manifest_files.append({"path": prefix + relative, "size": size})
         entries.append(("EXPORT_README.txt", None))
         entries.append(("manifest.json", None))
 
         manifest = {
             "format": "perfcattle-report-manifest",
-            "format_version": 1,
+            # v2: files[].path 改为相对 ZIP 根的完整路径，并新增 root。
+            "format_version": 2,
+            "root": root,
             "scene": scene,
             "generated_at": generated_at,
-            "files": [],
+            "files": manifest_files,
         }
-        for path in collected["members"]:
-            if not os.path.isfile(path):
-                continue
-            arcname = os.path.relpath(path, scene_dir).replace(os.sep, "/")
-            file_entry = {"path": arcname, "size": os.path.getsize(path)}
-            if arcname.lower().endswith(".log"):
-                try:
-                    with open(path, "r", encoding="utf-8", errors="replace") as fp:
-                        file_entry["lines"] = sum(1 for _ in fp)
-                except OSError:
-                    pass
-            manifest["files"].append(file_entry)
 
         readme = README.format(
             scene=scene,
             generated_at=generated_at,
+            root=prefix,
             files=_manifest_text(entries),
             format="perfcattle-unity-profiler-json",
             max_frames=options["max_frames"] or "unlimited",
@@ -497,14 +503,16 @@ class ReportPackageExporter(object):
 
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr(
-                "manifest.json",
+                prefix + "manifest.json",
                 json.dumps(manifest, ensure_ascii=False, indent=2),
             )
-            bundle.writestr("EXPORT_README.txt", readme)
+            bundle.writestr(prefix + "EXPORT_README.txt", readme)
             for path in collected["members"]:
                 if not os.path.isfile(path):
                     continue
-                arcname = os.path.relpath(path, scene_dir).replace(os.sep, "/")
+                arcname = prefix + os.path.relpath(path, scene_dir).replace(
+                    os.sep, "/"
+                )
                 extension = os.path.splitext(path)[1].lower()
                 compression = (
                     zipfile.ZIP_STORED
@@ -770,22 +778,26 @@ class ComparePackageExporter(object):
                     )
             entries.append(("README.txt", None))
 
+            zip_path = self._unique_zip_path(app)
+            # 根目录与 ZIP 同名，解压后自带一层文件夹。
+            prefix = os.path.splitext(os.path.basename(zip_path))[0] + "/"
+
             readme = COMPARE_README.format(
                 app=app,
                 platform=platform,
                 scenes=", ".join(scenes),
                 generated_at=generated_at,
+                root=prefix,
                 files=_manifest_text(entries),
                 max_frames=options["max_frames"] or "unlimited",
                 warnings=_warnings_block(warnings),
             )
 
-            zip_path = self._unique_zip_path(app)
             tmp_path = zip_path + ".tmp"
             with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as bundle:
-                bundle.write(compare_xls, "compare.xls")
-                bundle.write(compare_json, "compare.json")
-                bundle.writestr("README.txt", readme)
+                bundle.write(compare_xls, prefix + "compare.xls")
+                bundle.write(compare_json, prefix + "compare.json")
+                bundle.writestr(prefix + "README.txt", readme)
 
                 for scene, collected in scene_packages:
                     scene_dir = collected["scene_dir"]
@@ -795,7 +807,7 @@ class ComparePackageExporter(object):
                         relative = os.path.relpath(path, scene_dir).replace(
                             os.sep, "/"
                         )
-                        arcname = "scenes/{}/{}".format(scene, relative)
+                        arcname = prefix + "scenes/{}/{}".format(scene, relative)
                         extension = os.path.splitext(path)[1].lower()
                         compression = (
                             zipfile.ZIP_STORED

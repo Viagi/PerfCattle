@@ -89,20 +89,24 @@ def test_export_package_includes_unity_files(tmp_path):
     assert zip_path.endswith("{}_export.zip".format(scene))
 
     with zipfile.ZipFile(zip_path) as bundle:
+        root = scene + "_export/"
         names = set(bundle.namelist())
-        assert "apm_test.xls" in names
-        assert "result.json" in names
-        assert "unity/profiler.raw" in names
-        assert "unity/profiler.json" in names
-        assert "unity/memory_20261023_120000.snapshot" in names
-        assert "unity/meta.json" in names
-        assert "EXPORT_README.txt" in names
+        assert all(name.startswith(root) for name in names), names
+        assert root + "apm_test.xls" in names
+        assert root + "result.json" in names
+        assert root + "unity/profiler.raw" in names
+        assert root + "unity/profiler.json" in names
+        assert root + "unity/memory_20261023_120000.snapshot" in names
+        assert root + "unity/meta.json" in names
+        assert root + "EXPORT_README.txt" in names
 
-        payload = json.loads(bundle.read("unity/profiler.json").decode("utf-8"))
+        payload = json.loads(
+            bundle.read(root + "unity/profiler.json").decode("utf-8")
+        )
         assert payload["format"] == "perfcattle-unity-profiler-json"
         assert payload["summary"]["frame_count"] == 3
 
-        readme = bundle.read("EXPORT_README.txt").decode("utf-8")
+        readme = bundle.read(root + "EXPORT_README.txt").decode("utf-8")
         assert "文件清单" in readme
         for name in (
             "apm_test.xls",

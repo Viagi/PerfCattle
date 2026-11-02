@@ -102,35 +102,35 @@ Unity 版本或新的 Profiler 功能。
 
    ```text
    report/apm_<时间>/apm_<时间>_export.zip
-       apm_<时间>.xls                性能数据
-       result.json                   报告元信息
-       manifest.json                 包内清单：文件、大小、日志样本数
-       *.log                         全部原始采集日志（cpu/mem/fps/gpu/thermal/...）
-       apm_session.json              系统与 Unity 共用的时间原点
-       unity/profiler.raw            Unity Profiler 原始二进制流
-       unity/profiler.json           Unity Profiler 离线 JSON（不依赖 Unity）
-       unity/memory_*.snapshot       Memory Profiler 快照
-       unity/meta.json               Unity 采集元信息
-       EXPORT_README.txt             包内文件说明
+       apm_<时间>_export/            包内根目录，解压后自带一层文件夹
+           apm_<时间>.xls            性能数据
+           result.json               报告元信息
+           manifest.json             包内清单：路径（相对 ZIP 根）、大小
+           unity/profiler.raw        Unity Profiler 原始二进制流
+           unity/profiler.json       Unity Profiler 离线 JSON（不依赖 Unity）
+           unity/memory_*.snapshot   Memory Profiler 快照
+           unity/meta.json           Unity 采集元信息
+           EXPORT_README.txt         包内文件说明
    ```
 
-   `manifest.json` 记录了包内每个文件的路径、字节数和日志行数，因此导出包
-   可以独立于 PerfCattle 复核报告曲线与聚合结果。Unity `meta.json` 额外记录
-   `raw_complete`（原始流是否完整结束）与 `stream_error`（断流原因）。
+   `manifest.json` 以 `root` 记录根目录，`files[].path` 是相对 ZIP 根的完整
+   路径，因此导出包可以独立于 PerfCattle 复核报告曲线与聚合结果。Unity
+   `meta.json` 额外记录 `raw_complete`（原始流是否完整结束）与
+   `stream_error`（断流原因）。
 
    对比分析页的 **导出对比报告** 会生成一个包含对比汇总和各报告原始文件的
-   ZIP（位置在当前工作目录的 `report/` 下）：
+   ZIP（位置在当前工作目录的 `report/` 下），同样自带与 ZIP 同名的根目录：
 
    ```text
    report/compare_<app>_<时间>.zip
-       compare.xls                   对比汇总（指标为行，报告为列）
-       compare.json                  对比汇总的机器可读版本
-       scenes/<scene>/<scene>.xls    该报告的性能数据
-       scenes/<scene>/manifest.json  该报告的包内清单
-       scenes/<scene>/*.log          该报告的原始采集日志
-       scenes/<scene>/result.json    该报告的元信息
-       scenes/<scene>/unity/...      该报告的 Unity 原始文件与离线 JSON
-       README.txt                    包内文件说明
+       compare_<app>_<时间>/                     包内根目录
+           compare.xls                           对比汇总（指标为行，报告为列）
+           compare.json                          对比汇总的机器可读版本
+           scenes/<scene>/<scene>.xls            该报告的性能数据
+           scenes/<scene>/result.json            该报告的元信息
+           scenes/<scene>/manifest.json          该报告的包内清单
+           scenes/<scene>/unity/...              该报告的 Unity 原始文件与离线 JSON
+           README.txt                            包内文件说明
    ```
 
    每份报告的内容与单报告导出完全一致，因此对比包可以脱离 PerfCattle

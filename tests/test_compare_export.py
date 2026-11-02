@@ -68,7 +68,8 @@ def _write_report(
         (scene_dir / "gpu_stats.log").write_text(
             '10:00:00={"gpu_temp": 55.0, "gpu_clock": 300, "gpu_bus": 250, '
             '"gpu_mem_app": 600.0, "gpu_mem_total": 800.0, '
-            '"gpu_bw_read": 240.0, "gpu_bw_write": 60.0}\n',
+            '"gpu_bw_read": 240.0, "gpu_bw_write": 60.0, '
+            '"gpu_overdraw": 2.5}\n',
             encoding="utf-8",
         )
     if raw_path:
@@ -86,6 +87,11 @@ def _make_store(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "report").mkdir(exist_ok=True)
     return ReportStore()
+
+
+def _zip_root(zip_path):
+    """包内根目录与 ZIP 同名，解压后自带一层文件夹。"""
+    return os.path.splitext(os.path.basename(zip_path))[0] + "/"
 
 
 def test_compare_export_bundles_every_report(tmp_path, monkeypatch):
@@ -106,22 +112,26 @@ def test_compare_export_bundles_every_report(tmp_path, monkeypatch):
     assert zipfile.is_zipfile(zip_path)
 
     with zipfile.ZipFile(zip_path) as bundle:
+        root = _zip_root(zip_path)
         names = set(bundle.namelist())
-        assert "compare.xls" in names
-        assert "compare.json" in names
-        assert "README.txt" in names
+        assert all(name.startswith(root) for name in names), names
+        assert root + "compare.xls" in names
+        assert root + "compare.json" in names
+        assert root + "README.txt" in names
         for scene in ("run_a", "run_b"):
-            assert "scenes/{}/{}.xls".format(scene, scene) in names
-            assert "scenes/{}/result.json".format(scene) in names
-            assert "scenes/{}/unity/profiler.raw".format(scene) in names
-            assert "scenes/{}/unity/profiler.json".format(scene) in names
-            assert "scenes/{}/unity/meta.json".format(scene) in names
+            assert root + "scenes/{}/{}.xls".format(scene, scene) in names
+            assert root + "scenes/{}/result.json".format(scene) in names
+            assert root + "scenes/{}/unity/profiler.raw".format(scene) in names
+            assert root + "scenes/{}/unity/profiler.json".format(scene) in names
+            assert root + "scenes/{}/unity/meta.json".format(scene) in names
 
-        payload = json.loads(bundle.read("compare.json").decode("utf-8"))
+        payload = json.loads(
+            bundle.read(root + "compare.json").decode("utf-8")
+        )
         assert payload["format"] == "perfcattle-compare-report"
         assert [item["scene"] for item in payload["scenes"]] == ["run_a", "run_b"]
 
-        readme = bundle.read("README.txt").decode("utf-8")
+        readme = bundle.read(root + "README.txt").decode("utf-8")
         assert "文件清单" in readme
         assert "compare.xls" in readme
         assert "compare.json" in readme
@@ -203,11 +213,16 @@ def test_compare_export_bundles_every_report(tmp_path, monkeypatch):
             "run_a": 4.0,
             "run_b": 4.0,
         }
+        # Overdraw is already a ratio, so it passes through unconverted.
+        assert metrics[("GPU Stats", "Adreno Fragment Overdraw Ratio (x)")]["values"] == {
+            "run_a": 2.5,
+            "run_b": 2.5,
+        }
         # Missing metrics are not exported as misleading zero rows.
         assert ("Battery", "Current") not in metrics
 
         unity_json = json.loads(
-            bundle.read("scenes/run_a/unity/profiler.json").decode("utf-8")
+            bundle.read(root + "scenes/run_a/unity/profiler.json").decode("utf-8")
         )
         assert unity_json["format"] == "perfcattle-unity-profiler-json"
         assert unity_json["summary"]["frame_count"] == 3
@@ -235,8 +250,9 @@ def test_compare_export_reuses_profiler_json_on_repeat(tmp_path, monkeypatch):
     assert calls == []
 
     with zipfile.ZipFile(second["path"]) as bundle:
+        root = _zip_root(second["path"])
         profiler = json.loads(
-            bundle.read("scenes/run_a/unity/profiler.json").decode("utf-8")
+            bundle.read(root + "scenes/run_a/unity/profiler.json").decode("utf-8")
         )
     assert profiler["summary"]["frame_count"] == 3
 
@@ -250,11 +266,12 @@ def test_compare_export_includes_scene_without_unity(tmp_path, monkeypatch):
     result = store.export_compare("Android", ["run_a", "run_b"])
 
     with zipfile.ZipFile(result["path"]) as bundle:
+        root = _zip_root(result["path"])
         names = set(bundle.namelist())
-        assert "scenes/run_a/unity/profiler.json" in names
-        assert "scenes/run_b/run_b.xls" in names
-        assert "scenes/run_b/result.json" in names
-        assert "scenes/run_b/unity/profiler.json" not in names
+        assert root + "scenes/run_a/unity/profiler.json" in names
+        assert root + "scenes/run_b/run_b.xls" in names
+        assert root + "scenes/run_b/result.json" in names
+        assert root + "scenes/run_b/unity/profiler.json" not in names
 
 
 def test_compare_export_endpoint(tmp_path, monkeypatch):
@@ -282,8 +299,9 @@ def test_compare_export_endpoint(tmp_path, monkeypatch):
     assert payload["status"] == 1
     assert payload["platform"] == "Android"
     with zipfile.ZipFile(payload["path"]) as bundle:
+        root = _zip_root(payload["path"])
         profiler = json.loads(
-            bundle.read("scenes/run_a/unity/profiler.json").decode("utf-8")
+            bundle.read(root + "scenes/run_a/unity/profiler.json").decode("utf-8")
         )
     assert profiler["summary"]["sampled"] is True
     assert profiler["summary"]["exported_frame_count"] == 2
