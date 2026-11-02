@@ -24,6 +24,11 @@ from logzero import logger
 
 from perfcattle.unity import raw_reader as rr
 
+# 帧时间戳偏离中位数超过 6 小时就判定为重同步误判出的假帧（与
+# frame_counters.MAX_FRAME_DEVIATION_SECONDS 同一条策略）。这里 scale 的
+# 单位是微秒/tick，所以阈值也按微秒表达。
+MAX_FRAME_DEVIATION_US = 6 * 3600.0 * 1_000_000.0
+
 
 class HotspotError(Exception):
     pass
@@ -523,6 +528,40 @@ class _ThreadAggregator(object):
         return output
 
 
+def _clean_frames(frames, scale):
+    """剔除重同步误判出的假帧。
+
+    损坏 block 偶尔会把随机字节当成 MSG_FRAME，得到野 frame_index 和远超
+    采集时长的 frame_time。真实帧的时间集中在中位数附近且随索引单调递增，
+    用这两条兜住（与 frame_counters._clean_ticks 同源）。
+    ``scale`` 是 tick -> 微秒的比例（header["scale"]）。
+    """
+    if not frames:
+        return {}
+    items = sorted(frames.items())  # 按 frame_index 升序
+    ticks = [
+        entry["main_time"] if entry.get("main_time") is not None else entry.get("time")
+        for _, entry in items
+    ]
+    valid = sorted(tick for tick in ticks if tick is not None)
+    if not valid:
+        return frames
+    median = valid[len(valid) // 2]
+    kept = {}
+    last = None
+    for (index, entry), tick in zip(items, ticks):
+        if tick is None:
+            kept[index] = entry
+            continue
+        if abs(tick - median) * scale > MAX_FRAME_DEVIATION_US:
+            continue
+        if last is not None and tick <= last:
+            continue
+        kept[index] = entry
+        last = tick
+    return kept
+
+
 class HotspotReader(object):
     def __init__(self, raw_path):
         self.raw_path = raw_path
@@ -598,7 +637,7 @@ class HotspotReader(object):
                     break
                 parser.parse(thread_id, data, collector, offset)
                 offset = fp.tell()
-        frames = collector.frames
+        frames = _clean_frames(collector.frames, header["scale"])
         self._index = {
             "header": header,
             "frames": frames,

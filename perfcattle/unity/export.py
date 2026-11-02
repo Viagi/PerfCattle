@@ -24,7 +24,9 @@ from logzero import logger
 from perfcattle.unity.hotspots import HotspotError, HotspotReader
 
 FORMAT = "perfcattle-unity-profiler-json"
-FORMAT_VERSION = 1
+# v2: HotspotReader 现在会剔除重同步误判出的野帧，summary 的 avg/max 帧时长
+# 不再被单个异常时间戳污染；旧 v1 缓存需要重建。
+FORMAT_VERSION = 2
 
 DEFAULT_MAX_FRAMES = 1000
 DEFAULT_TOP_MARKERS = 30

@@ -141,3 +141,27 @@ def test_incomplete_stream_is_flagged(tmp_path):
     assert info["complete"] is False
     assert info["error"] in ("truncated block", "bad footer signature", "bad block signature")
     assert info["frame_count"] >= 0
+
+
+def test_corrupted_frame_is_dropped_from_index(tmp_path):
+    """重同步误判出的野 frame_index / 野时间戳不能进入帧索引。
+
+    否则导出的 profiler.json summary 会被这一个假帧的异常时长污染。
+    """
+    t1 = 1_000_000_000
+    t2 = 1_100_000_000
+    t3 = 1_200_000_000
+    header = _header()
+    meta = _block(GLOBAL, [_thread_info(MAIN_ID, "Main Thread")], 0)
+    frames = _block(MAIN_ID, [_frame(1, t1), _frame(2, t2), _frame(3, t3)], 1)
+    # 13e18 ns ≈ 412 年，明显是损坏数据；frame_index 也远大于真实帧数。
+    bogus = _block(MAIN_ID, [_frame(129302528, 13_000_000_000_000_000_000)], 2)
+    path = tmp_path / "profiler.raw"
+    path.write_bytes(header + meta + frames + bogus)
+
+    reader = HotspotReader(str(path))
+    assert [item["index"] for item in reader.frames()] == [1, 2, 3]
+    assert reader.info()["frame_count"] == 3
+    # 逐帧时长仍来自相邻真实帧，不再被假帧拉爆。
+    assert reader.frame(3, "main")["duration_us"] == 100000.0
+
