@@ -52,6 +52,7 @@ GPU_METRICS = (
     ("gpu_mem_total", "显存(总计)", "Total Memory (MB)", "gpu", 2, True, True, "MB"),
     ("gpu_bw_read_frame", "带宽读/帧", "Read (MB/frame)", "gpu", 2, True, True, "MB/frame"),
     ("gpu_bw_write_frame", "带宽写/帧", "Write (MB/frame)", "gpu", 2, True, True, "MB/frame"),
+    ("gpu_overdraw", "Adreno GPU 片段倍率", "Adreno Fragment Overdraw Ratio (x)", "gpu", 2, True, True, "x"),
 )
 
 # 对比页补充分组：group -> (中文标题, 英文标题)

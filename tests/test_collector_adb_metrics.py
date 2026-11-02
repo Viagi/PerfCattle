@@ -20,6 +20,19 @@ from perfcattle.report.log_io import LogIO
 from perfcattle.core.metrics import MetricSample, MetricStatus
 
 
+KGSL_PATH = "/sys/class/kgsl/kgsl-3d0/gpubusy"
+
+
+@pytest.fixture
+def kgsl_util_source(monkeypatch):
+    """把 GPU 数据源固定成 kgsl gpubusy，这些用例只验证采样语义。"""
+    monkeypatch.setattr(
+        gpu_module,
+        "probe_util_source",
+        lambda deviceId: ("kgsl_gpubusy", KGSL_PATH, "cumulative_delta"),
+    )
+
+
 @pytest.fixture(autouse=True)
 def clear_collector_caches():
     FPS.clear()
@@ -330,7 +343,7 @@ def test_android_fps_reuses_running_monitor_across_instances(monkeypatch):
     assert FakeMonitor.starts == 1
 
 
-def test_android_gpu_cumulative_counter_uses_delta(monkeypatch):
+def test_android_gpu_cumulative_counter_uses_delta(monkeypatch, kgsl_util_source):
     mock_adb = MagicMock()
     outputs = iter(["25 100", "50 200", ""])
     mock_adb.shell.side_effect = lambda cmd, deviceId, timeout=None: next(outputs)
@@ -348,7 +361,7 @@ def test_android_gpu_cumulative_counter_uses_delta(monkeypatch):
     assert gpu._last_gpu == 25.0
 
 
-def test_android_gpu_windowed_counter_keeps_sampling(monkeypatch):
+def test_android_gpu_windowed_counter_keeps_sampling(monkeypatch, kgsl_util_source):
     """A windowed kgsl node drops/stalls between reads; that must not stop
     the GPU curve (regression: every sample was reported as a reset)."""
     mock_adb = MagicMock()
@@ -366,7 +379,7 @@ def test_android_gpu_windowed_counter_keeps_sampling(monkeypatch):
     assert gpu._counter_semantics == "window_ratio"
 
 
-def test_android_gpu_treats_invalid_output_as_unavailable(monkeypatch):
+def test_android_gpu_treats_invalid_output_as_unavailable(monkeypatch, kgsl_util_source):
     mock_adb = MagicMock()
     mock_adb.shell.return_value = "not-a-number nope"
     monkeypatch.setattr(gpu_module, "adb", mock_adb)
@@ -375,7 +388,7 @@ def test_android_gpu_treats_invalid_output_as_unavailable(monkeypatch):
         GPU("com.example", "device-1").getAndroidGpuRate()
 
 
-def test_android_gpu_treats_idle_zero_pair_as_zero_percent(monkeypatch):
+def test_android_gpu_treats_idle_zero_pair_as_zero_percent(monkeypatch, kgsl_util_source):
     """An idle Adreno reports ``0 0``; that is 0%, not a broken counter."""
     mock_adb = MagicMock()
     mock_adb.shell.return_value = "0 0"
@@ -384,7 +397,7 @@ def test_android_gpu_treats_idle_zero_pair_as_zero_percent(monkeypatch):
     assert GPU("com.example", "device-idle").getAndroidGpuRate() == 0
 
 
-def test_android_gpu_treats_busy_without_total_as_unavailable(monkeypatch):
+def test_android_gpu_treats_busy_without_total_as_unavailable(monkeypatch, kgsl_util_source):
     mock_adb = MagicMock()
     mock_adb.shell.return_value = "500 0"
     monkeypatch.setattr(gpu_module, "adb", mock_adb)
@@ -393,7 +406,7 @@ def test_android_gpu_treats_busy_without_total_as_unavailable(monkeypatch):
         GPU("com.example", "device-bad").getAndroidGpuRate()
 
 
-def test_android_gpu_accepts_zero_utilization_as_valid(monkeypatch):
+def test_android_gpu_accepts_zero_utilization_as_valid(monkeypatch, kgsl_util_source):
     mock_adb = MagicMock()
     outputs = iter(["0 100", "0 200"])
     mock_adb.shell.side_effect = lambda cmd, deviceId, timeout=None: next(outputs)

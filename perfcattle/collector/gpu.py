@@ -14,6 +14,11 @@ from perfcattle.collector.base import (
     CollectorUnavailableError,
     adb_shell,
 )
+from perfcattle.collector.gpu_stats import (
+    probe_util_source,
+    describe_util_unavailable,
+    parse_util_text,
+)
 
 
 class GPU(ReusableCollector):
@@ -21,6 +26,10 @@ class GPU(ReusableCollector):
     SAMPLER_INTERVAL_SECONDS = 1.0
     SAMPLER_STALE_TTL_SECONDS = 5.0
     _gpu_cache = {}
+    # deviceId -> (source, path, semantics) 或 None（探测失败）；设备不支持的
+    # 结论整场会话只算一次，避免每秒重试四条 adb 命令。
+    _util_source_map = {}
+    _util_unavailable_reason = {}
 
     def __init__(self, pkgName, deviceId, platform=Platform.Android):
         self.pkgName = pkgName
@@ -32,6 +41,7 @@ class GPU(ReusableCollector):
         # None until a second reading reveals whether the node is cumulative.
         self._gpu_counter_mode = None
         self._counter_semantics = "unknown"
+        self._counter_source = "kgsl_gpubusy"
 
     @classmethod
     def _make_cache_key(cls, platform, deviceId, pkgName):
@@ -45,6 +55,8 @@ class GPU(ReusableCollector):
     def clear(cls):
         super().clear()
         cls._gpu_cache.clear()
+        cls._util_source_map.clear()
+        cls._util_unavailable_reason.clear()
 
     def _cache_key(self):
         return self._make_cache_key(self.platform, self.deviceId, self.pkgName)
@@ -58,9 +70,43 @@ class GPU(ReusableCollector):
             return CachedSample(cached)
         raise CollectorUnavailableError("no valid GPU sample")
 
+    def _util_source(self):
+        """返回本设备可读的 GPU 占用率节点，整场会话只探测一次。"""
+        key = self.deviceId
+        if key in GPU._util_source_map:
+            return GPU._util_source_map[key]
+        source = probe_util_source(key)
+        GPU._util_source_map[key] = source
+        if source is None:
+            reason = describe_util_unavailable(key)
+            GPU._util_unavailable_reason[key] = reason
+            # 只报一次：不支持的机型每秒采样一次，重复上报会把日志刷爆。
+            logger.warning("[GPU] %s", reason)
+        elif source[0] != "kgsl_gpubusy":
+            logger.info("[GPU] using %s (%s)", source[0], source[1])
+        return source
+
     def _sample_android_gpu_rate(self):
-        result = adb_shell(adb, cmd="cat /sys/class/kgsl/kgsl-3d0/gpubusy", deviceId=self.deviceId, timeout=self.ADB_TIMEOUT)
-        parts = result.strip().split()
+        source = self._util_source()
+        if source is None:
+            raise CollectorUnavailableError(
+                GPU._util_unavailable_reason.get(
+                    self.deviceId, "GPU 占用率不可读：没有可用的 GPU 节点"
+                )
+            )
+        name, path, semantics = source
+        self._counter_source = name
+        result = adb_shell(adb, cmd="cat {}".format(path), deviceId=self.deviceId, timeout=self.ADB_TIMEOUT)
+        text = (result or "").strip()
+        if semantics != "cumulative_delta":
+            value = parse_util_text(text, semantics)
+            if value is None:
+                raise CollectorUnavailableError("no valid GPU sample: invalid GPU counter")
+            self._last_gpu = value
+            self._gpu_cache[self._cache_key()] = value
+            self._counter_semantics = "window_ratio"
+            return value
+        parts = text.split()
         if len(parts) < 2:
             raise CollectorUnavailableError("no valid GPU sample: invalid GPU counter")
         try:
@@ -128,7 +174,11 @@ class GPU(ReusableCollector):
             if cached is not None:
                 logger.warning("[GPU] %s, using cached value", e)
                 return cached
-            logger.warning("[GPU] %s, no cached value", e)
+            # 机型本身不支持时，探测阶段已经报过一次原因，这里不必每秒重复。
+            if self.deviceId in GPU._util_source_map and GPU._util_source_map[self.deviceId] is None:
+                logger.debug("[GPU] %s, no cached value", e)
+            else:
+                logger.warning("[GPU] %s, no cached value", e)
             raise
 
     def getiOSGpuRate(self):
@@ -144,5 +194,5 @@ class GPU(ReusableCollector):
             if not isinstance(gpu, MetricSample) or gpu.status in (MetricStatus.OK, MetricStatus.CACHED):
                 _f.add_log(os.path.join(_f.report_dir, "gpu.log"), apm_time, log_value)
         if unified:
-            return gpu.to_dict() if isinstance(gpu, MetricSample) else MetricSample.ok("gpu", gpu, unit="percent", source="kgsl_gpubusy", aggregation=self._counter_semantics).to_dict()
+            return gpu.to_dict() if isinstance(gpu, MetricSample) else MetricSample.ok("gpu", gpu, unit="percent", source=self._counter_source, aggregation=self._counter_semantics).to_dict()
         return gpu

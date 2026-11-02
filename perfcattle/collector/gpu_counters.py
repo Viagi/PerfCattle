@@ -121,3 +121,89 @@ class GpuBandwidth(object):
 
         _READY.pop(self.deviceId, None)
         return {}
+
+
+class GpuOverdraw(object):
+    """采样 Adreno 硬件片段倍率（平均每个像素的片段着色倍率）。
+
+    overdraw = PERF_RB_PS_INVOCATIONS / PERF_RB_Z_PASS，即片段着色调用数
+    除以通过深度测试的片段数。两个计数器都在 RB 组（group 11），a6xx 与
+    a7xx 的 selector 一致（见 Mesa freedreno ``*_perfcntrs.xml``）：
+
+        shaded (PERF_RB_PS_INVOCATIONS) = 11:22
+        passed  (PERF_RB_Z_PASS)        = 11:17
+
+    kgsl perfcounter 是 GPU 全局且累加的：两次采样之间做差再取比值，得到
+    该窗口内的平均 overdraw。设备不支持 / 权限不足时返回 {}，不影响其他
+    采集。
+    """
+
+    SHADED = (11, 22)
+    PASSED = (11, 17)
+    CACHE_SECONDS = 1.5
+
+    def __init__(self, deviceId):
+        self.deviceId = deviceId
+        self._bandwidth = GpuBandwidth(deviceId)
+        self._last_shaded = None
+        self._last_passed = None
+        self._last_data = None
+        self._last_ts = 0.0
+
+    def _read_raw(self):
+        """读一次两个计数器的累计值，返回 (shaded, passed) 或 (None, None)。"""
+        code, out, err = _run(
+            self.deviceId,
+            [
+                "shell",
+                f"{_REMOTE_TOOL} --read "
+                f"{self.SHADED[0]}:{self.SHADED[1]},"
+                f"{self.PASSED[0]}:{self.PASSED[1]} --count 1",
+            ],
+            timeout=10,
+        )
+        # `--read` 每行形如 `<timestamp>,<shaded>,<passed>`（累计原始值），
+        # 也可能不带时间戳；这里取最后两个逗号字段，兼容两种布局。
+        for line in reversed((out or "").splitlines()):
+            if "," not in line:
+                continue
+            parts = line.split(",")
+            if len(parts) < 2:
+                continue
+            try:
+                shaded = int(float(parts[-2]))
+                passed = int(float(parts[-1]))
+            except (IndexError, ValueError):
+                continue
+            if shaded < 0 or passed <= 0:
+                continue
+            return shaded, passed
+        return None, None
+
+    def sample(self, platform=Platform.Android):
+        if platform != Platform.Android:
+            return {}
+        if not self._bandwidth.prepare():
+            return {}
+        now = time.time()
+        if self._last_data is not None and now - self._last_ts < self.CACHE_SECONDS:
+            return dict(self._last_data)
+
+        shaded, passed = self._read_raw()
+        if shaded is None or passed is None:
+            return {}
+
+        if self._last_shaded is not None and self._last_passed is not None:
+            d_shaded = shaded - self._last_shaded
+            d_passed = passed - self._last_passed
+            self._last_shaded, self._last_passed = shaded, passed
+            # 计数器复位（差值为负）或窗口内没有通过深度的片段时缺值。
+            if d_passed <= 0 or d_shaded < 0:
+                return {}
+            self._last_data = {"gpu_overdraw": round(d_shaded / d_passed, 2)}
+            self._last_ts = time.time()
+            return dict(self._last_data)
+
+        # 首次采样只记录基准，下一次采样才能算出窗口比值。
+        self._last_shaded, self._last_passed = shaded, passed
+        return {}

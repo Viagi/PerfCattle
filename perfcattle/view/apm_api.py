@@ -37,6 +37,22 @@ d = Devices()
 f = ReportStore()
 method = Method()
 
+# 采集失败的明细每秒都会重复一次（例如 GPU 节点无权限）。同一设备同一原因
+# 只在日志里展开一次，其余降到 debug，避免把运行日志刷爆。
+_SAMPLE_ERROR_SEEN = {}
+_SAMPLE_ERROR_REPEAT_SECONDS = 300
+
+
+def log_sample_error(scope, device, error):
+    key = (scope, device, str(error))
+    now = datetime.datetime.now()
+    last = _SAMPLE_ERROR_SEEN.get(key)
+    _SAMPLE_ERROR_SEEN[key] = now
+    if last is not None and (now - last).total_seconds() < _SAMPLE_ERROR_REPEAT_SECONDS:
+        logger.debug("%s sampling failed on %s: %s", scope, device, error)
+        return
+    logger.warning("%s sampling failed on %s: %s", scope, device, error)
+
 
 def _ios_sampling_error(exc):
     return {"status": 0, "msg": str(exc), "retryable": not isinstance(exc, IOSRecoveryExhausted)}
@@ -604,11 +620,12 @@ def getGpu():
         value = gpu.getGPU()
         result = {"status": 1, "gpu": value}
     except Exception as e:
-        logger.exception(e)
+        log_sample_error("gpu", device, e)
         if platform == Platform.iOS:
             return _ios_sampling_error(e)
         # Do not fabricate 0%: a null point leaves a gap in the curve while
-        # still letting the page keep polling.
+        # still letting the page keep polling. ``msg`` tells the page why the
+        # curve is empty instead of silently drawing a flat zero line.
         result = {"status": 1, "gpu": None, "msg": str(e)}
     return result
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""GPU 扩展指标采集：使用率、频率、总线、温度、显存、读写带宽。
+"""GPU 扩展指标采集：使用率、频率、总线、温度、显存、读写带宽、Adreno 片段倍率。
 
 每个数据源每会话探测一次；缺失或被 SELinux 限制的节点会被跳过，
 因此在只开放部分指标的机型上仍能采集其余数据。
@@ -13,7 +13,7 @@ from perfcattle.core.adb_client import adb
 from perfcattle.collector.base import adb_read_optional, adb_shell
 from perfcattle.core.platform import Platform
 from perfcattle.core.metrics import MetricSample, MetricStatus
-from perfcattle.collector.gpu_counters import GpuBandwidth
+from perfcattle.collector.gpu_counters import GpuBandwidth, GpuOverdraw
 
 BYTES_PER_MB = 1024 * 1024
 
@@ -23,6 +23,10 @@ _UTIL_SOURCES = [
     ("kernel_gpu_busy", "/sys/kernel/gpu/gpu_busy", "window_ratio"),
     ("mali_utilization", "/sys/class/misc/mali0/device/utilization", "window_ratio"),
 ]
+
+# 主 GPU 曲线与 GPU Stats 面板共用同一份数据源顺序，避免两处各探测一次
+# 得到不同结论（例如一台机器上统计面板有曲线、主曲线却是 0）。
+UTIL_SOURCES = _UTIL_SOURCES
 
 _CLOCK_SOURCES = [
     ("kgsl_gpuclk", "/sys/class/kgsl/kgsl-3d0/gpuclk"),
@@ -76,6 +80,56 @@ def _parse_gpubusy(text):
     return round(used / total * 100, 2)
 
 
+_UTIL_ERROR_MARKERS = (
+    "permission denied",
+    "no such file",
+    "not found",
+    "inaccessible",
+    "cat:",
+)
+
+
+def parse_util_text(text, semantics="window_ratio"):
+    """把 GPU 占用率节点内容解析成百分比；解析不出来返回 None。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    # cat 的错误信息里也带数字（例如 kgsl-3d0），必须先把错误文本挡掉，
+    # 否则会被当成一个合法读数写进曲线。
+    if any(marker in lowered for marker in _UTIL_ERROR_MARKERS):
+        return None
+    if semantics == "cumulative_delta":
+        value = _parse_gpubusy(text)
+        if value is not None:
+            return value
+    return _parse_percentage(text)
+
+
+def probe_util_source(deviceId):
+    """按 _UTIL_SOURCES 顺序探测，返回第一个可读的 (name, path, semantics)。"""
+    for name, path, semantics in _UTIL_SOURCES:
+        text = _read(deviceId, path)
+        if text.strip() and parse_util_text(text, semantics) is not None:
+            return name, path, semantics
+    return None
+
+
+def describe_util_unavailable(deviceId):
+    """一次 adb 调用取回每个候选节点的失败原因，拼成可展示的说明。"""
+    paths = [path for _, path, _ in _UTIL_SOURCES]
+    cmd = "; ".join(
+        'printf "%s: "; cat "%s" 2>&1 | head -1' % (path, path) for path in paths
+    )
+    output = adb_read_optional(adb, cmd=cmd, deviceId=deviceId, timeout=8) or ""
+    details = [line.strip() for line in output.splitlines() if line.strip()]
+    detail = "; ".join(details) or "no readable node"
+    hint = ""
+    if "Permission denied" in output:
+        hint = "；该机型 SELinux 拒绝 shell 读取 GPU 节点，需要 root 才能拿到占用率"
+    return "GPU 占用率不可读（{}）{}".format(detail, hint)
+
+
 def _parse_hz_to_mhz(text):
     value = _to_number(text)
     if value is None:
@@ -112,6 +166,7 @@ class GpuStats(object):
         self._mem_cache = {}
         self._mem_ts = 0.0
         self._bandwidth = GpuBandwidth(deviceId)
+        self._overdraw = GpuOverdraw(deviceId)
         self.previous_busy = None
         self.previous_total = None
         # None until a second reading reveals whether the node is cumulative.
@@ -208,12 +263,7 @@ class GpuStats(object):
     def probe(self):
         if self._probed:
             return self._sources
-        util = self._probe(
-            _UTIL_SOURCES,
-            lambda t: _parse_gpubusy(t)
-            if _parse_gpubusy(t) is not None
-            else _parse_percentage(t),
-        )
+        util = probe_util_source(self.deviceId)
         if util:
             self._sources["gpu_util"] = util
             self.counter_source = util[0]
@@ -305,6 +355,10 @@ class GpuStats(object):
             data.update({key: MetricSample.ok(key, value, unit="MB/s", source="gpu_perfcounter").to_dict() for key, value in self._bandwidth.sample().items()})
         except Exception as e:
             logger.debug(f"gpu stats: bandwidth sampling failed: {e}")
+        try:
+            data.update({key: MetricSample.ok(key, value, unit="x", source="gpu_perfcounter").to_dict() for key, value in self._overdraw.sample().items()})
+        except Exception as e:
+            logger.debug(f"gpu stats: overdraw sampling failed: {e}")
         return data
 
 

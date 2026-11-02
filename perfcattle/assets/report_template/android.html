@@ -689,9 +689,10 @@
                         </div>
                         <div class="card gpu-stats-card mb-3" id="gpu-stats-card" style="display: none;">
                             <div class="card-header">
-                                <div class='card-title'>GPU Clock/Bus (MHz), Memory (MB) &amp; Bandwidth (MB/frame)</div>
+                                <div class='card-title'>GPU Clock/Bus (MHz), Memory (MB), Bandwidth (MB/frame) &amp; Adreno Fragment Ratio (x)</div>
                                 <div class="card-actions btn-actions">
-                                    <span class="text-muted">Temp: {{ gpu_stats.get('gpu_temp', '-') }} &nbsp; Read: {{ gpu_stats.get('gpu_bw_read_frame', '-') }} MB/frame &nbsp; Write: {{ gpu_stats.get('gpu_bw_write_frame', '-') }} MB/frame</span>
+                                    <span class="text-muted">Adreno 片段倍率: {{ gpu_stats.get('gpu_overdraw', '-') }}x &nbsp; Temp: {{ gpu_stats.get('gpu_temp', '-') }} &nbsp; Read: {{ gpu_stats.get('gpu_bw_read_frame', '-') }} MB/frame &nbsp; Write: {{ gpu_stats.get('gpu_bw_write_frame', '-') }} MB/frame</span>
+                                    <small class="text-muted d-block">GPU 全局采样窗口内的片段着色倍率；与 Unity Scene Overdraw 相关但不等价，也不提供物体级定位。</small>
                                     <a class="btn-action cursor-pointer" onclick="screenshot('gpu-stats-card','gpu_stats.png')">PNG</a>
                                 </div>
                             </div>
@@ -951,7 +952,8 @@
         var gpuStatsOptions = options('line');
         gpuStatsOptions.yaxis = [
             { seriesName: ['Clock (MHz)', 'Bus (MHz)', 'Memory (MB)'], title: { text: 'MHz / MB' } },
-            { seriesName: ['Read (MB/frame)', 'Write (MB/frame)'], opposite: true, title: { text: 'MB/frame' } }
+            { seriesName: ['Read (MB/frame)', 'Write (MB/frame)'], opposite: true, title: { text: 'MB/frame' } },
+            { seriesName: ['Adreno Fragment Ratio (x)'], opposite: true, title: { text: 'x' } }
         ];
         var gpu_stats_chart = new ApexCharts(
             document.querySelector("#chart-gpu-stats"), gpuStatsOptions
@@ -972,6 +974,9 @@
         },{
             name: 'Write (MB/frame)',
             data: {{ gpu_stats_charts.get('gpu_bw_write_frame', []) }}
+        },{
+            name: 'Adreno Fragment Ratio (x)',
+            data: {{ gpu_stats_charts.get('gpu_overdraw', []) }}
         }])
     }
 
