@@ -6,6 +6,8 @@ import logging
 from perfcattle.core.logging_config import (
     STARTUP_LOG_ATTR,
     ConsoleLogFilter,
+    SafeRotatingFileHandler,
+    TeeStdout,
     _set_console_level,
 )
 
@@ -66,3 +68,46 @@ def test_console_logging_keeps_startup_logs_and_errors_only():
             logger.addHandler(original_handler)
         logger.setLevel(original_level)
         logger.propagate = original_propagate
+
+
+def test_rollover_works_while_tee_holds_the_log_open(tmp_path):
+    log_path = tmp_path / "perfcattle.log"
+    tee = TeeStdout(io.StringIO(), str(log_path))
+    handler = SafeRotatingFileHandler(
+        str(log_path), maxBytes=200, backupCount=2, encoding="utf-8"
+    )
+    try:
+        for index in range(10):
+            handler.emit(_log_record(logging.INFO, "line %d %s" % (index, "x" * 60)))
+        tee.write("stdout line\n")
+        tee.flush()
+
+        assert (tmp_path / "perfcattle.log.1").exists()
+        assert log_path.read_text(encoding="utf-8")
+    finally:
+        tee._file.close()
+        handler.close()
+
+
+def test_rollover_failure_backs_off_instead_of_raising(tmp_path, monkeypatch):
+    log_path = tmp_path / "perfcattle.log"
+    handler = SafeRotatingFileHandler(
+        str(log_path), maxBytes=10, backupCount=1, encoding="utf-8"
+    )
+    attempts = []
+
+    def failing_rotate(source, dest):
+        attempts.append(dest)
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(handler, "rotate", failing_rotate)
+    try:
+        handler.emit(_log_record(logging.INFO, "first message that is long enough"))
+        handler.emit(_log_record(logging.INFO, "second message while backing off"))
+
+        assert len(attempts) == 1
+        assert "second message while backing off" in log_path.read_text(
+            encoding="utf-8"
+        )
+    finally:
+        handler.close()

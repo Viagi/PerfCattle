@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 from logging.handlers import RotatingFileHandler
 
 
@@ -17,6 +18,98 @@ BACKUP_COUNT = 5
 CONSOLE_LOG_LEVEL = logging.ERROR
 STARTUP_LOG_LEVEL = logging.INFO
 STARTUP_LOG_ATTR = "perfcattle_startup"
+ROLLOVER_RETRY_SECONDS = 60.0
+
+
+def _open_log_append(path, buffering=1):
+    """Open a log file for appending without blocking rotation on Windows.
+
+    Python's ``open()`` does not share delete access, so an open handle (the
+    stdout tee, another PerfCattle process) makes ``os.rename`` fail during
+    log rollover with WinError 32. Requesting FILE_SHARE_DELETE lets the
+    rename go through while existing writers keep appending to the rotated
+    file.
+    """
+    if os.name != "nt":
+        return open(path, "a", encoding="utf-8", buffering=buffering)
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    generic_write = 0x40000000
+    share_all = 0x1 | 0x2 | 0x4  # READ | WRITE | DELETE
+    open_always = 4
+    file_attribute_normal = 0x80
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    handle = kernel32.CreateFileW(
+        path,
+        generic_write,
+        share_all,
+        None,
+        open_always,
+        file_attribute_normal,
+        None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_APPEND | os.O_WRONLY)
+    except Exception:
+        kernel32.CloseHandle(handle)
+        raise
+    return os.fdopen(fd, "a", encoding="utf-8", buffering=buffering)
+
+
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """Rotating file handler that survives a locked log file on Windows."""
+
+    def __init__(self, *args, **kwargs):
+        self._rollover_retry_at = 0.0
+        super().__init__(*args, **kwargs)
+
+    def _open(self):
+        return _open_log_append(
+            self.baseFilename,
+            buffering=1 if self.encoding is not None else -1,
+        )
+
+    def shouldRollover(self, record):
+        if time.monotonic() < self._rollover_retry_at:
+            return False
+        return super().shouldRollover(record)
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError as exc:
+            # Retry later instead of failing every record in the meantime.
+            self._rollover_retry_at = time.monotonic() + ROLLOVER_RETRY_SECONDS
+            if self.stream is None:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+            try:
+                print(
+                    "PerfCattle log rotation delayed: {}".format(exc),
+                    file=sys.__stderr__,
+                )
+            except Exception:
+                pass
+        else:
+            self._rollover_retry_at = 0.0
 
 
 class ConsoleLogFilter(logging.Filter):
@@ -39,7 +132,7 @@ class TeeStdout:
         self.stream = stream
         self.log_path = log_path
         self.echo = echo
-        self._file = open(log_path, "a", encoding="utf-8", buffering=1)
+        self._file = _open_log_append(log_path)
 
     def write(self, data):
         if self.echo:
@@ -84,7 +177,7 @@ def _add_file_handler(logger, log_path, level=logging.INFO):
     if _has_file_handler(logger, log_path):
         return
 
-    handler = RotatingFileHandler(
+    handler = SafeRotatingFileHandler(
         log_path,
         maxBytes=MAX_LOG_BYTES,
         backupCount=BACKUP_COUNT,
