@@ -317,7 +317,7 @@ def test_compare_export_rejects_wrong_scene_count(tmp_path, monkeypatch):
     ).get_json()
 
     assert payload["status"] == 0
-    assert "2-6" in payload["msg"]
+    assert "2-8" in payload["msg"]
 
 
 def test_compare_export_rejects_invalid_or_mismatched_scenes(tmp_path, monkeypatch):

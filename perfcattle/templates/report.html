@@ -34,7 +34,7 @@
             <button type="button" class="btn btn-compare disabled" id="btn-compare-selected" onclick="compareSelected()">
                 <svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M10 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2z" /><path d="M4 8h2" /><path d="M4 12h2" /><path d="M4 16h2" /><path d="M18 8h2" /><path d="M18 12h2" /><path d="M18 16h2" /></svg>
                 {% if lan == 'cn' %} 对比 {% else %} Compare {% endif %}
-                <span class="badge bg-secondary ms-1" id="compare-selected-count">0/6</span>
+                <span class="badge bg-secondary ms-1" id="compare-selected-count">0/8</span>
             </button>
             <button type="button" class="btn btn-remove-all disabled" data-bs-toggle="modal" data-bs-target="#modal-danger-selected">
                 <svg t="1635400029781" class="icon" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="17941" width="200" height="200"><path d="M877.79 217.23H624.22c0-36.02-29.2-65.23-65.23-65.23H465c-36.02 0-65.23 29.2-65.23 65.23H146.21c-18.01 0-32.61 14.6-32.61 32.61 0 18.01 14.6 32.61 32.61 32.61h49.75l14.43 528.79c1.06 33.91 25.21 60.76 54.64 60.76h493.93c29.43 0 53.58-26.86 54.64-60.76l14.48-528.79h49.7c18.01 0 32.61-14.6 32.61-32.61 0.01-18.01-14.59-32.61-32.6-32.61zM364.24 748.41c-17.98 0.82-33.4-10.01-34.44-24.19L308 427.56c-1.04-14.18 12.69-26.34 30.67-27.16 17.98-0.82 33.4 10.01 34.45 24.19l21.8 296.67c1.04 14.17-12.7 26.33-30.68 27.15z m180.37-25.42c0 14.2-14.6 25.72-32.61 25.72-18.01 0-32.61-11.51-32.61-25.72V425.83c0-14.2 14.6-25.72 32.61-25.72 18.01 0 32.61 11.51 32.61 25.72v297.16zM716 427.56l-21.8 296.67c-1.04 14.18-16.46 25.01-34.44 24.19-17.98-0.82-31.71-12.98-30.67-27.16l21.8-296.67c1.04-14.18 16.46-25.01 34.44-24.19 17.98 0.82 31.72 12.98 30.67 27.16z" fill="#FF5D5D" p-id="17942"></path></svg>
@@ -348,10 +348,10 @@
 
     function updateSelectionActions(){
         var rows = selectedReportRows();
-        $('#compare-selected-count').text(rows.length + '/6');
+        $('#compare-selected-count').text(rows.length + '/8');
         $('.btn-remove-all').toggleClass('disabled', rows.length === 0);
 
-        var canCompare = rows.length >= 2 && rows.length <= 6;
+        var canCompare = rows.length >= 2 && rows.length <= 8;
         if(canCompare){
             var first = rows[0];
             canCompare = rows.every(function(row){
@@ -463,41 +463,38 @@
     function editOneData(old_scene){
         window.event.preventDefault();
         $('#scenename').val(old_scene);
-        var new_scene = $('#scenename').val().trim();
-        $('#scenename').change(function(){
-            new_scene = $(this).val().trim();
-            console.log(new_scene)
-        });
-        if(new_scene){
-            $('#edit_confirm').on('click', function () {
-                $('#cancel_edit_confirm').click();
-                $.ajax({
-                    url: "/apm/edit/report",
-                    type: "GET",
-                    async: true,
-                    cache: false,
-                    data:{
-                        old_scene:old_scene,
-                        new_scene: new_scene
-                    },
-                    beforeSend: function () {
-                        SwalLoading(uiText('正在保存', 'Updating'), new_scene);
-                    },
-                    complete: function () {
+        // 每次打开弹窗都重新绑定，避免取消后再打开时旧处理器继续触发多次重命名。
+        $('#edit_confirm').off('click').on('click', function () {
+            var new_scene = $('#scenename').val().trim();
+            if(!new_scene){
+                SwalFire('error', uiText('重命名失败', 'update failed'), uiText('场景名不能为空', 'scene cannot be empty'))
+                return;
+            }
+            $('#cancel_edit_confirm').click();
+            $.ajax({
+                url: "/apm/edit/report",
+                type: "GET",
+                async: true,
+                cache: false,
+                data:{
+                    old_scene:old_scene,
+                    new_scene: new_scene
+                },
+                beforeSend: function () {
+                    SwalLoading(uiText('正在保存', 'Updating'), new_scene);
+                },
+                success: function (data) {
+                    if(data['status'] != 1 ){
+                        SwalFire('error', uiText('重命名失败', 'update failed !'), data['msg'], 2000);
+                    }else{
                         location.reload();
-                    },
-                    success: function (data) {
-                        if(data['status'] != 1 ){
-                            SwalFire('error', uiText('重命名失败', 'update failed !'), data['msg'], 2000);
-                        }else{
-                            location.reload();
-                        }
                     }
-                });
+                },
+                error: function () {
+                    SwalFire('error', uiText('重命名失败', 'update failed !'), uiText('请求失败', 'Server Error'), 2000);
+                }
             });
-        }else{
-            SwalFire('error', uiText('重命名失败', 'update failed'), uiText('场景名不能为空', 'scene cannot be empty'))
-        }
+        });
     }
 </script>
 {% endblock %}

@@ -391,6 +391,45 @@ def test_report_batch_delete_removes_all_selected_reports(monkeypatch, tmp_path)
     assert report_dir.exists()
 
 
+def test_edit_report_sanitizes_before_conflict_check_and_validates_paths(
+    monkeypatch, tmp_path
+):
+    report_dir = tmp_path / "report"
+    report_dir.mkdir()
+    for scene in ("old", "newname", "taken"):
+        scene_dir = report_dir / scene
+        scene_dir.mkdir()
+        (scene_dir / "result.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(report_api_module.f, "report_dir", str(report_dir))
+    app = Flask(__name__)
+    app.register_blueprint(report_api_module.report_api)
+    client = app.test_client()
+
+    # 规范化后的 new name 与已有目录冲突，应在重命名前被拦截。
+    response = client.get(
+        "/apm/edit/report",
+        query_string={"old_scene": "old", "new_scene": "new name"},
+    )
+    assert response.json == {"status": 0, "msg": "scene existed"}
+    assert (report_dir / "old").exists()
+
+    response = client.get(
+        "/apm/edit/report",
+        query_string={"old_scene": "../outside", "new_scene": "renamed"},
+    )
+    assert response.json["status"] == 0
+    assert (report_dir / "old").exists()
+
+    response = client.get(
+        "/apm/edit/report",
+        query_string={"old_scene": "old", "new_scene": "next & report"},
+    )
+    assert response.json == {"status": 1}
+    assert (report_dir / "next_report").exists()
+    assert not (report_dir / "old").exists()
+
+
 def test_background_sampler_falls_back_to_sync_sample_before_first_cache():
     """A first poll must not surface "no cached value" while the background
     thread is still queued behind the shared ADB semaphore."""

@@ -182,9 +182,9 @@ class ReportManager:
             model: 只保留该模式的报告，例如 "normal"（None 表示不过滤）
 
         Returns:
-            list: 按修改时间倒序排列的场景目录列表
+            list: 按创建时间倒序排列的场景目录列表
         """
-        dirs = []
+        entries = []
         for name in os.listdir(self.report_dir):
             path = os.path.join(self.report_dir, name)
             if not os.path.isdir(path):
@@ -192,13 +192,17 @@ class ReportManager:
             result_path = os.path.join(path, "result.json")
             if not os.path.isfile(result_path):
                 continue
-            if app is not None or platform is not None or model is not None:
-                try:
-                    with open(result_path, encoding="utf-8") as fp:
-                        meta = json.load(fp)
-                except (OSError, ValueError):
+            meta = {}
+            try:
+                with open(result_path, encoding="utf-8") as fp:
+                    loaded = json.load(fp)
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, ValueError):
+                if app is not None or platform is not None or model is not None:
                     continue
-                if not isinstance(meta, dict):
+            if app is not None or platform is not None or model is not None:
+                if not meta:
                     continue
                 if app is not None and meta.get("app") != app:
                     continue
@@ -206,15 +210,14 @@ class ReportManager:
                     continue
                 if model is not None and meta.get("model") != model:
                     continue
-            dirs.append(name)
-        dir_list = list(
-            reversed(
-                sorted(
-                    dirs,
-                    key=lambda x: os.path.getmtime(os.path.join(self.report_dir, x)),
-                )
-            )
-        )
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = 0.0
+            # 用 result.json 的创建时间排序，重命名目录或导出产物都不会改变顺序。
+            entries.append((str(meta.get("ctime") or ""), mtime, name))
+        entries.sort(reverse=True)
+        dir_list = [name for _, _, name in entries]
         if scene in dir_list:
             dir_list.remove(scene)
         return dir_list

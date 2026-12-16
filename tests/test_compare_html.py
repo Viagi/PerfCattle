@@ -107,4 +107,4 @@ def test_compare_html_endpoint(tmp_path, monkeypatch):
         "/apm/export/html/compare?scenes=run_a&platform=Android"
     ).get_json()
     assert single["status"] == 0
-    assert "2-6" in single["msg"]
+    assert "2-8" in single["msg"]

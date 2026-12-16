@@ -247,23 +247,43 @@ def makeReport():
 @report_api.route("/apm/edit/report", methods=["post", "get"])
 def editReport():
     """Edit test report records"""
-    old_scene = method._request(request, "old_scene")
-    new_scene = method._request(request, "new_scene")
-    report_dir = os.path.join(os.getcwd(), "report")
-    if old_scene == new_scene:
+    old_scene = str(method._request(request, "old_scene") or "").strip()
+    new_scene = str(method._request(request, "new_scene") or "").strip()
+    report_dir = os.path.abspath(f.report_dir)
+    # 先规范化再检查，保证校验的名字与真正重命名使用的名字一致。
+    new_scene = (
+        new_scene.replace("/", "_")
+        .replace("\\", "_")
+        .replace(" ", "")
+        .replace("&", "_")
+    )
+    if not old_scene or not new_scene or new_scene in (".", ".."):
+        result = {"status": 0, "msg": "invalid scene name"}
+    elif old_scene == new_scene:
         result = {"status": 0, "msg": "scene not changed"}
-    elif os.path.exists(os.path.join(report_dir, new_scene)):
-        result = {"status": 0, "msg": "scene existed"}
     else:
-        try:
-            new_scene = new_scene.replace("/", "_").replace(" ", "").replace("&", "_")
-            os.rename(
-                os.path.join(report_dir, old_scene), os.path.join(report_dir, new_scene)
-            )
-            result = {"status": 1}
-        except Exception as e:
-            logger.exception(e)
-            result = {"status": 0, "msg": str(e)}
+        source = os.path.abspath(os.path.join(report_dir, old_scene))
+        target = os.path.abspath(os.path.join(report_dir, new_scene))
+        if (
+            os.path.dirname(source) != report_dir
+            or os.path.dirname(target) != report_dir
+            or source == report_dir
+            or target == report_dir
+        ):
+            result = {"status": 0, "msg": "invalid scene name"}
+        elif not os.path.isdir(source):
+            result = {"status": 0, "msg": "scene not found"}
+        elif os.path.normcase(source) != os.path.normcase(target) and os.path.exists(
+            target
+        ):
+            result = {"status": 0, "msg": "scene existed"}
+        else:
+            try:
+                os.rename(source, target)
+                result = {"status": 1}
+            except Exception as e:
+                logger.exception(e)
+                result = {"status": 0, "msg": str(e)}
     return result
 
 
@@ -481,13 +501,13 @@ def getLogCompareData():
 
 @report_api.route("/apm/log/compare_multi", methods=["post", "get"])
 def getLogCompareMultiData():
-    """Return one target's log data for 2-6 compared scenes."""
+    """Return one target's log data for 2-8 compared scenes."""
     scenes = _request_scenes()
     target = method._request(request, "target")
     platform = method._request(request, "platform")
     try:
-        if not 2 <= len(scenes) <= 6:
-            raise ValueError("scenes must contain 2-6 reports")
+        if not 2 <= len(scenes) <= 8:
+            raise ValueError("scenes must contain 2-8 reports")
         payload = []
         for scene in scenes:
             handler = _log_data_handlers(platform, scene).get(target)

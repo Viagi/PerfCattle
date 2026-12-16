@@ -62,7 +62,7 @@ BINARY_EXTENSIONS = {".raw", ".snapshot", ".mp4", ".data"}
 COMPARE_FORMAT = "perfcattle-compare-report"
 COMPARE_FORMAT_VERSION = 1
 COMPARE_MIN_SCENES = 2
-COMPARE_SCENE_LIMIT = 6
+COMPARE_SCENE_LIMIT = 8
 
 README = """PerfCattle 测试报告导出包
 ==========================
@@ -553,7 +553,7 @@ class ComparePackageExporter(object):
             if scene and scene not in cleaned:
                 cleaned.append(scene)
         if not COMPARE_MIN_SCENES <= len(cleaned) <= COMPARE_SCENE_LIMIT:
-            raise ValueError("scenes must contain 2-6 reports")
+            raise ValueError("scenes must contain 2-8 reports")
 
         root = os.path.abspath(self.report_dir)
         metas = []

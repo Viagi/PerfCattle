@@ -56,10 +56,10 @@ def test_compare_multi_returns_every_scene(tmp_path, monkeypatch):
     assert payload["scenes"][0]["data"]["cpuAppData"]
 
 
-def test_compare_multi_rejects_more_than_six_scenes(tmp_path, monkeypatch):
+def test_compare_multi_rejects_more_than_eight_scenes(tmp_path, monkeypatch):
     report_dir = tmp_path / "report"
     report_dir.mkdir()
-    scenes = ["scene_{}".format(index) for index in range(7)]
+    scenes = ["scene_{}".format(index) for index in range(9)]
     for scene in scenes:
         _write_report(report_dir, scene)
 
@@ -71,7 +71,7 @@ def test_compare_multi_rejects_more_than_six_scenes(tmp_path, monkeypatch):
     ).get_json()
 
     assert payload["status"] == 0
-    assert "2-6" in payload["msg"]
+    assert "2-8" in payload["msg"]
 
 
 def test_compare_page_renders_multiple_scenes(tmp_path, monkeypatch):

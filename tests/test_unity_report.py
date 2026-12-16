@@ -285,6 +285,58 @@ def test_list_other_scenes_ignores_non_report_entries(tmp_path):
     assert manager.list_other_scenes("missing") == ["scene2", "scene1"]
 
 
+def test_list_other_scenes_orders_by_ctime_not_mtime(tmp_path):
+    import json
+
+    report = tmp_path / "report"
+    report.mkdir()
+    for scene, ctime, mtime in (
+        ("older", "2026-01-01-00-00-00", 2000),
+        ("newer", "2026-01-02-00-00-00", 1000),
+    ):
+        scene_dir = report / scene
+        scene_dir.mkdir()
+        (scene_dir / "result.json").write_text(
+            json.dumps({"ctime": ctime}), encoding="utf-8"
+        )
+        os.utime(scene_dir, (mtime, mtime))
+
+    with patch("os.getcwd", return_value=str(tmp_path)):
+        manager = ReportManager()
+    assert manager.list_other_scenes("missing") == ["newer", "older"]
+
+
+def test_report_page_orders_by_ctime_not_directory_mtime(tmp_path, monkeypatch):
+    import json
+    from perfcattle.web import app
+
+    report = tmp_path / "report"
+    report.mkdir()
+    for scene, ctime, mtime in (
+        ("scene_older", "2026-01-01-00-00-00", 2000),
+        ("scene_newer", "2026-01-02-00-00-00", 1000),
+    ):
+        scene_dir = report / scene
+        scene_dir.mkdir()
+        (scene_dir / "result.json").write_text(
+            json.dumps(
+                {
+                    "app": "com.test",
+                    "platform": "Android",
+                    "model": "normal",
+                    "devices": "device",
+                    "ctime": ctime,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.utime(scene_dir, (mtime, mtime))
+
+    monkeypatch.chdir(tmp_path)
+    body = app.test_client().get("/report?lan=cn").get_data(as_text=True)
+    assert body.index("scene_newer") < body.index("scene_older")
+
+
 def test_list_other_scenes_filters_app_platform_and_model(tmp_path):
     import json
 

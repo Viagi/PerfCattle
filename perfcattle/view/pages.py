@@ -84,15 +84,13 @@ def report():
     if not os.path.exists(report_dir):
         os.mkdir(report_dir)
     dirs = os.listdir(report_dir)
-    dir_list = reversed(
-        sorted(dirs, key=lambda x: os.path.getmtime(os.path.join(report_dir, x)))
-    )
-    apm_data = []
-    for dir in dir_list:
+    entries = []
+    for dir in dirs:
         if dir.split(".")[-1] not in ["log", "json", "mkv"]:
+            scene_dir = os.path.join(report_dir, dir)
             try:
                 with open(
-                    os.path.join(report_dir, dir, "result.json"),
+                    os.path.join(scene_dir, "result.json"),
                     encoding="utf-8",
                 ) as fpath:
                     json_data = json.loads(fpath.read())
@@ -105,13 +103,21 @@ def report():
                     "ctime": json_data["ctime"],
                     "video": json_data.get("video", 0),
                 }
-                apm_data.append(dict_data)
+                try:
+                    mtime = os.path.getmtime(scene_dir)
+                except OSError:
+                    mtime = 0.0
+                # 按报告自身的创建时间排序；目录 mtime 会因重命名、导出等操作
+                # 发生变化，不能作为列表顺序依据。
+                entries.append(((str(dict_data["ctime"] or ""), mtime, dir), dict_data))
             except FileNotFoundError:
                 # Skip directories without result.json (corrupted/incomplete reports)
                 continue
             except Exception as e:
                 logger.exception(e)
                 continue
+    entries.sort(key=lambda item: item[0], reverse=True)
+    apm_data = [dict_data for _, dict_data in entries]
     apm_data_len = len(apm_data)
     return render_template("report.html", **locals())
 
@@ -172,7 +178,7 @@ def analysis_pk():
     return render_template("analysis_pk.html", **locals())
 
 
-COMPARE_SCENE_LIMIT = 6
+COMPARE_SCENE_LIMIT = 8
 
 # 已采集的 Unity/GPU 指标只在 metric_catalog 登记一次；对比页从这里取
 # 需要补充展示的部分（page_extra=True），摘要行与曲线卡片自动生成。
