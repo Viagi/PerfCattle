@@ -165,3 +165,40 @@ def test_corrupted_frame_is_dropped_from_index(tmp_path):
     # 逐帧时长仍来自相邻真实帧，不再被假帧拉爆。
     assert reader.frame(3, "main")["duration_us"] == 100000.0
 
+
+def test_index_cache_is_reused_and_invalidated(tmp_path):
+    import os
+
+    path = _stream(tmp_path)
+    first = HotspotReader(path)
+    expected = [item["index"] for item in first.frames()]
+    assert os.path.isfile(first.cache_path)
+
+    # 同一个 raw 再次打开应直接读缓存，不再扫描整条流。
+    second = HotspotReader(path)
+
+    def fail_build():
+        raise AssertionError("index should be loaded from cache")
+
+    second._build_index = fail_build
+    assert [item["index"] for item in second.frames()] == expected
+    data = second.frame(2, "main")
+    assert data["hierarchy"][0]["name"] == "Main Root"
+
+    # raw 变化后缓存必须失效并重新解析。
+    with open(path, "r+b") as fp:
+        fp.seek(0, os.SEEK_END)
+        fp.write(b"\x00")
+    os.utime(path, (os.path.getatime(path), os.path.getmtime(path) + 5))
+    third = HotspotReader(path)
+    built = []
+    original = third._build_index
+
+    def tracked_build():
+        built.append(True)
+        return original()
+
+    third._build_index = tracked_build
+    assert [item["index"] for item in third.frames()] == expected
+    assert built == [True]
+

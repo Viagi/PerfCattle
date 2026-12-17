@@ -2644,7 +2644,7 @@
             type: 'GET',
             async: true,
             cache: false,
-            timeout: 180000,
+            timeout: 600000,
             success: function(data) {
                 if (!data || data.status != 1 || !data.frames || !data.frames.length) {
                     unityHotspotSetStatus((data && data.msg) || '没有可用的 Unity profiler 数据', true);
@@ -2712,7 +2712,7 @@
             type: 'GET',
             async: true,
             cache: false,
-            timeout: 180000,
+            timeout: 300000,
             success: function(data) {
                 unityHotspotState.loading = false;
                 $('#unity-hotspot-load').prop('disabled', false);

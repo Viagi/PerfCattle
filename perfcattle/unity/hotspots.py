@@ -16,6 +16,7 @@
 偏移、主线程时间）和 marker/线程表；之后按偏移 seek，只解析目标帧附近
 的数据。索引和帧结果都缓存在进程内。
 """
+import json
 import os
 import struct
 import threading
@@ -29,72 +30,13 @@ from perfcattle.unity import raw_reader as rr
 # 单位是微秒/tick，所以阈值也按微秒表达。
 MAX_FRAME_DEVIATION_US = 6 * 3600.0 * 1_000_000.0
 
+INDEX_CACHE_FORMAT = "perfcattle-unity-hotspot-index"
+# v1: 扫描结果落盘，报告页重启后不用重新扫整条 raw。
+INDEX_CACHE_VERSION = 1
+
 
 class HotspotError(Exception):
     pass
-
-
-class _Reader(object):
-    __slots__ = ("data", "pos")
-
-    def __init__(self, data):
-        self.data = data
-        self.pos = 0
-
-    def u8(self):
-        value = self.data[self.pos]
-        self.pos += 1
-        return value
-
-    def u16(self):
-        value = struct.unpack_from("<H", self.data, self.pos)[0]
-        self.pos += 2
-        return value
-
-    def u32(self):
-        value = struct.unpack_from("<I", self.data, self.pos)[0]
-        self.pos += 4
-        return value
-
-    def i32(self):
-        value = struct.unpack_from("<i", self.data, self.pos)[0]
-        self.pos += 4
-        return value
-
-    def u64(self):
-        value = struct.unpack_from("<Q", self.data, self.pos)[0]
-        self.pos += 8
-        return value
-
-    def i64(self):
-        value = struct.unpack_from("<q", self.data, self.pos)[0]
-        self.pos += 8
-        return value
-
-    def f32(self):
-        value = struct.unpack_from("<f", self.data, self.pos)[0]
-        self.pos += 4
-        return value
-
-    def f64(self):
-        value = struct.unpack_from("<d", self.data, self.pos)[0]
-        self.pos += 8
-        return value
-
-    def string(self):
-        length = self.u32()
-        start = self.pos
-        self.pos += length
-        return bytes(self.data[start:self.pos]).decode("utf-8", "replace")
-
-    def skip_string(self):
-        length = self.u32()
-        self.pos += length
-        return length
-
-    def align(self, enabled):
-        if enabled:
-            self.pos = (self.pos + 3) & ~3
 
 
 class _Collector(object):
@@ -114,6 +56,12 @@ class _Collector(object):
 
 
 class _FrameScan(_Collector):
+    # Index scan only needs frames / markers / threads; skipping sample hooks
+    # avoids millions of no-op calls while scanning a large raw stream.
+    on_begin = None
+    on_end = None
+    on_gc = None
+
     def __init__(self, main_thread_id):
         self.main_thread_id = main_thread_id
         self.frames = {}
@@ -226,210 +174,301 @@ class _FrameCollector(_Collector):
 
 
 class _MessageParser(object):
-    """Incremental message parser shared by index scan and frame extraction."""
+    """Incremental message parser shared by index scan and frame extraction.
+
+    The raw stream is dominated by BEGIN/END sample messages, so the hot loop
+    is written without per-field helper calls (same approach as
+    ``raw_reader.RawStatsParser``). Message layouts mirror the Unity 2022.3
+    PD3U format.
+    """
 
     def __init__(self, version, align):
         self.version = version
         self.align = align
 
     def parse(self, thread_id, data, collector, block_offset):
-        reader = _Reader(data)
-        while reader.pos < len(data):
-            message_type = reader.u16()
-            reader.align(self.align)
-            try:
-                if not self._message(reader, message_type, thread_id, collector, block_offset):
+        size = len(data)
+        pos = 0
+        unpack_from = struct.unpack_from
+        align = self.align
+        version = self.version
+        on_frame = collector.on_frame
+        on_begin = collector.on_begin
+        on_end = collector.on_end
+        on_gc = collector.on_gc
+        on_thread = getattr(collector, "on_thread", None)
+        on_sampler = getattr(collector, "on_sampler", None)
+        try:
+            while pos < size:
+                if pos + 2 > size:
                     return
-            except Exception:
-                # A partial metadata blob or a desynchronized block: drop the
-                # remainder of this block and continue with the next one.
-                return
+                message_type = unpack_from("<H", data, pos)[0]
+                pos += 2
+                if align:
+                    pos = (pos + 3) & ~3
 
-    def _message(self, r, message_type, thread_id, collector, block_offset):
-        if message_type == rr.MSG_PROFILER_STATE:
-            r.u32()
-            r.u64()
-            r.u32()
-        elif message_type == rr.MSG_THREAD_INFO:
-            tid = r.u64()
-            if self.version >= 538444067:
-                r.u64()
-            r.u32()
-            group = r.string()
-            r.align(self.align)
-            name = r.string()
-            r.align(self.align)
-            if hasattr(collector, "on_thread"):
-                collector.on_thread(tid, name, group)
-        elif message_type == rr.MSG_SAMPLER_INFO:
-            sampler_id = r.u32()
-            flags = r.u16()
-            r.u16()
-            name = r.string()
-            r.align(self.align)
-            count = r.u8()
-            r.align(self.align)
-            for _ in range(count):
-                r.u16()
-                r.align(self.align)
-                r.skip_string()
-                r.align(self.align)
-            if hasattr(collector, "on_sampler"):
-                collector.on_sampler(sampler_id, name, flags)
-        elif message_type == rr.MSG_FRAME:
-            frame_index = r.u32()
-            frame_time = r.u64()
-            collector.on_frame(thread_id, frame_index, frame_time, block_offset)
-        elif message_type in (rr.MSG_BEGIN_SAMPLE, rr.MSG_SAMPLE):
-            r.u8()
-            r.align(self.align)
-            sampler_id = r.u32()
-            sample_time = r.u64()
-            collector.on_begin(thread_id, sampler_id, sample_time)
-        elif message_type in (
-            rr.MSG_BEGIN_SAMPLE_WITH_INSTANCE_ID,
-            rr.MSG_SAMPLE_WITH_INSTANCE_ID,
-        ):
-            r.u8()
-            r.align(self.align)
-            sampler_id = r.u32()
-            sample_time = r.u64()
-            r.i32()
-            collector.on_begin(thread_id, sampler_id, sample_time)
-        elif message_type in (
-            rr.MSG_BEGIN_SAMPLE_WITH_METADATA,
-            rr.MSG_SAMPLE_WITH_METADATA,
-        ):
-            r.u8()
-            r.align(self.align)
-            sampler_id = r.u32()
-            sample_time = r.u64()
-            count = r.u8()
-            r.align(self.align)
-            metadata = []
-            for _ in range(count):
-                metadata.append(self._metadata(r))
-            collector.on_begin(thread_id, sampler_id, sample_time, metadata)
-        elif message_type in (rr.MSG_END_SAMPLE, rr.MSG_END_SAMPLE_WITH_INSTANCE_ID):
-            r.u8()
-            r.align(self.align)
-            sampler_id = r.u32()
-            sample_time = r.u64()
-            if message_type == rr.MSG_END_SAMPLE_WITH_INSTANCE_ID:
-                r.i32()
-            collector.on_end(thread_id, sampler_id, sample_time)
-        elif message_type == rr.MSG_GC_ALLOC:
-            collector.on_gc(thread_id, r.u32())
-        elif message_type == rr.MSG_METHOD_JIT_INFO:
-            r.u64()
-            r.u64()
-            r.u32()
-            r.skip_string()
-            r.align(self.align)
-            r.skip_string()
-            r.align(self.align)
-            r.u32()
-        elif message_type == rr.MSG_CATEGORY_INFO:
-            r.u16()
-            r.u16()
-            r.u16()
-            r.skip_string()
-            r.align(self.align)
-        elif message_type == rr.MSG_CATEGORY_STATE:
-            r.u16()
-            r.u16()
-            r.align(self.align)
-        elif message_type == rr.MSG_UNITY_NATIVE_TYPE_INFO:
-            r.u32()
-            r.u32()
-            r.skip_string()
-            r.align(self.align)
-        elif message_type == rr.MSG_UNITY_OBJECT_INFO:
-            r.i32()
-            r.i32()
-            r.skip_string()
-            r.align(self.align)
-            r.u32()
-            r.i32()
-            r.i64()
-            r.u64()
-        elif message_type == rr.MSG_GFX_RESOURCE_INFO:
-            r.u64()
-            r.u64()
-            r.u64()
-        elif message_type == rr.MSG_CALLSTACK:
-            r.u32()
-            frames = r.u8()
-            r.pos += 8 * frames
-        elif message_type == rr.MSG_LOCAL_ASYNC_METADATA_ANCHOR:
-            r.u32()
-        elif message_type == rr.MSG_LOCAL_GPU_SAMPLE:
-            r.u32()
-            r.u32()
-            r.u8()
-            r.align(self.align)
-        elif message_type == rr.MSG_CLEANUP_THREAD:
-            r.u64()
-        elif message_type == rr.MSG_FLOW_EVENT:
-            r.u8()
-            r.align(self.align)
-            r.u32()
-        elif message_type == rr.MSG_ALL_PROFILER_STATS:
-            r.u32()
-            count = r.i32()
-            if count < 0:
-                return False
-            r.pos += 4 * count
-        elif message_type == rr.MSG_AUDIO_INSTANCE_DATA:
-            for _ in range(3):
-                count = r.i32()
-                if count < 0:
-                    return False
-                r.pos += 4 * count
-            r.skip_string()
-            r.align(self.align)
-        elif message_type in (rr.MSG_UI_SYSTEM_CANVAS, rr.MSG_UI_EVENTS):
-            count = 2 if message_type == rr.MSG_UI_SYSTEM_CANVAS else 3
-            for _ in range(count):
-                length = r.i32()
-                if length < 0:
-                    return False
-                r.pos += length
-                r.align(self.align)
-        else:
-            return False
-        if r.pos > len(r.data):
-            return False
-        return True
+                if message_type == rr.MSG_FRAME:
+                    if pos + 12 > size:
+                        return
+                    frame_index, frame_time = unpack_from("<IQ", data, pos)
+                    pos += 12
+                    on_frame(thread_id, frame_index, frame_time, block_offset)
+                elif message_type == rr.MSG_BEGIN_SAMPLE or message_type == rr.MSG_SAMPLE:
+                    pos += 1
+                    if align:
+                        pos = (pos + 3) & ~3
+                    if pos + 12 > size:
+                        return
+                    sampler_id, sample_time = unpack_from("<IQ", data, pos)
+                    pos += 12
+                    if on_begin is not None:
+                        on_begin(thread_id, sampler_id, sample_time)
+                elif message_type == rr.MSG_END_SAMPLE:
+                    pos += 1
+                    if align:
+                        pos = (pos + 3) & ~3
+                    if pos + 12 > size:
+                        return
+                    sampler_id, sample_time = unpack_from("<IQ", data, pos)
+                    pos += 12
+                    if on_end is not None:
+                        on_end(thread_id, sampler_id, sample_time)
+                elif (
+                    message_type == rr.MSG_BEGIN_SAMPLE_WITH_INSTANCE_ID
+                    or message_type == rr.MSG_SAMPLE_WITH_INSTANCE_ID
+                ):
+                    pos += 1
+                    if align:
+                        pos = (pos + 3) & ~3
+                    if pos + 16 > size:
+                        return
+                    sampler_id, sample_time = unpack_from("<IQ", data, pos)
+                    pos += 16
+                    if on_begin is not None:
+                        on_begin(thread_id, sampler_id, sample_time)
+                elif message_type == rr.MSG_END_SAMPLE_WITH_INSTANCE_ID:
+                    pos += 1
+                    if align:
+                        pos = (pos + 3) & ~3
+                    if pos + 16 > size:
+                        return
+                    sampler_id, sample_time = unpack_from("<IQ", data, pos)
+                    pos += 16
+                    if on_end is not None:
+                        on_end(thread_id, sampler_id, sample_time)
+                elif (
+                    message_type == rr.MSG_BEGIN_SAMPLE_WITH_METADATA
+                    or message_type == rr.MSG_SAMPLE_WITH_METADATA
+                ):
+                    pos += 1
+                    if align:
+                        pos = (pos + 3) & ~3
+                    if pos + 13 > size:
+                        return
+                    sampler_id, sample_time = unpack_from("<IQ", data, pos)
+                    pos += 12
+                    count = data[pos]
+                    pos += 1
+                    if align:
+                        pos = (pos + 3) & ~3
+                    for _ in range(count):
+                        pos = _skip_metadata(data, pos, size, align)
+                    if on_begin is not None:
+                        on_begin(thread_id, sampler_id, sample_time)
+                elif message_type == rr.MSG_GC_ALLOC:
+                    if pos + 4 > size:
+                        return
+                    size_value = unpack_from("<I", data, pos)[0]
+                    pos += 4
+                    if on_gc is not None:
+                        on_gc(thread_id, size_value)
+                elif message_type == rr.MSG_THREAD_INFO:
+                    if pos + 12 > size:
+                        return
+                    tid = unpack_from("<Q", data, pos)[0]
+                    pos += 8
+                    if version >= 538444067:
+                        if pos + 8 > size:
+                            return
+                        pos += 8
+                    if pos + 4 > size:
+                        return
+                    pos += 4
+                    pos, group = _read_string(data, pos, size, align)
+                    pos, name = _read_string(data, pos, size, align)
+                    if on_thread is not None:
+                        on_thread(tid, name, group)
+                elif message_type == rr.MSG_SAMPLER_INFO:
+                    if pos + 8 > size:
+                        return
+                    sampler_id = unpack_from("<I", data, pos)[0]
+                    flags = unpack_from("<H", data, pos + 4)[0]
+                    pos += 8
+                    pos, name = _read_string(data, pos, size, align)
+                    if pos + 1 > size:
+                        return
+                    count = data[pos]
+                    pos += 1
+                    if align:
+                        pos = (pos + 3) & ~3
+                    for _ in range(count):
+                        if pos + 2 > size:
+                            return
+                        pos += 2
+                        if align:
+                            pos = (pos + 3) & ~3
+                        if pos + 4 > size:
+                            return
+                        length = unpack_from("<I", data, pos)[0]
+                        pos += 4 + length
+                        if pos > size:
+                            return
+                        if align:
+                            pos = (pos + 3) & ~3
+                    if on_sampler is not None:
+                        on_sampler(sampler_id, name, flags)
+                elif message_type == rr.MSG_PROFILER_STATE:
+                    pos += 16
+                elif message_type == rr.MSG_METHOD_JIT_INFO:
+                    pos += 20
+                    pos, _ = _read_string(data, pos, size, align)
+                    pos, _ = _read_string(data, pos, size, align)
+                    pos += 4
+                elif message_type == rr.MSG_CATEGORY_INFO:
+                    pos += 6
+                    pos, _ = _read_string(data, pos, size, align)
+                elif message_type == rr.MSG_CATEGORY_STATE:
+                    pos += 4
+                    if align:
+                        pos = (pos + 3) & ~3
+                elif message_type == rr.MSG_UNITY_NATIVE_TYPE_INFO:
+                    pos += 8
+                    pos, _ = _read_string(data, pos, size, align)
+                elif message_type == rr.MSG_UNITY_OBJECT_INFO:
+                    pos += 8
+                    pos, _ = _read_string(data, pos, size, align)
+                    pos += 24
+                elif message_type == rr.MSG_GFX_RESOURCE_INFO:
+                    pos += 24
+                elif message_type == rr.MSG_CALLSTACK:
+                    if pos + 5 > size:
+                        return
+                    frames = data[pos + 4]
+                    pos += 5 + 8 * frames
+                elif message_type == rr.MSG_LOCAL_ASYNC_METADATA_ANCHOR:
+                    pos += 4
+                elif message_type == rr.MSG_LOCAL_GPU_SAMPLE:
+                    pos += 9
+                    if align:
+                        pos = (pos + 3) & ~3
+                elif message_type == rr.MSG_CLEANUP_THREAD:
+                    pos += 8
+                elif message_type == rr.MSG_FLOW_EVENT:
+                    pos += 1
+                    if align:
+                        pos = (pos + 3) & ~3
+                    pos += 4
+                elif message_type == rr.MSG_ALL_PROFILER_STATS:
+                    if pos + 8 > size:
+                        return
+                    pos += 4
+                    count = unpack_from("<i", data, pos)[0]
+                    pos += 4
+                    if count < 0:
+                        return
+                    pos += 4 * count
+                elif message_type == rr.MSG_AUDIO_INSTANCE_DATA:
+                    for _ in range(3):
+                        if pos + 4 > size:
+                            return
+                        count = unpack_from("<i", data, pos)[0]
+                        pos += 4
+                        if count < 0:
+                            return
+                        pos += 4 * count
+                    pos, _ = _read_string(data, pos, size, align)
+                elif (
+                    message_type == rr.MSG_UI_SYSTEM_CANVAS
+                    or message_type == rr.MSG_UI_EVENTS
+                ):
+                    count = 2 if message_type == rr.MSG_UI_SYSTEM_CANVAS else 3
+                    for _ in range(count):
+                        if pos + 4 > size:
+                            return
+                        length = unpack_from("<i", data, pos)[0]
+                        pos += 4
+                        if length < 0:
+                            return
+                        pos += length
+                        if align:
+                            pos = (pos + 3) & ~3
+                else:
+                    return
+                if pos > size:
+                    return
+        except Exception:
+            # A partial metadata blob or a desynchronized block: drop the
+            # remainder of this block and continue with the next one.
+            return
 
-    def _metadata(self, r):
-        meta_type = r.u8()
-        r.align(self.align)
-        if meta_type in (rr.META_INSTANCE_ID, rr.META_INT32):
-            return r.i32()
-        if meta_type in (rr.META_UINT32, rr.META_GFX_RESOURCE_ID, rr.META_ENTITY_ID):
-            return r.u32()
-        if meta_type == rr.META_INT64:
-            return r.i64()
-        if meta_type == rr.META_UINT64:
-            return r.u64()
-        if meta_type == rr.META_FLOAT:
-            return r.f32()
-        if meta_type == rr.META_DOUBLE:
-            return r.f64()
-        if meta_type in (rr.META_STRING, rr.META_STRING16, rr.META_BLOB8):
-            length = r.i32()
-            if length < 0:
-                raise ValueError("bad metadata length")
-            r.pos += length
-            r.align(self.align)
-            return None
-        if meta_type == rr.META_VEC3:
-            r.pos += 12
-            return None
-        if meta_type in (rr.META_NONE, rr.META_COUNT):
-            return None
+
+def _read_string(data, pos, size, align):
+    if pos + 4 > size:
+        raise ValueError("truncated string length")
+    length = struct.unpack_from("<I", data, pos)[0]
+    pos += 4
+    end = pos + length
+    if end > size:
+        raise ValueError("truncated string")
+    value = bytes(data[pos:end]).decode("utf-8", "replace")
+    if align:
+        end = (end + 3) & ~3
+    return end, value
+
+
+def _skip_metadata(data, pos, size, align):
+    if pos + 1 > size:
+        raise ValueError("truncated metadata type")
+    meta_type = data[pos]
+    pos += 1
+    if align:
+        pos = (pos + 3) & ~3
+    # Metadata values are not used by the hotspot tree; only their length
+    # matters when walking the sample stream.
+    if meta_type == rr.META_NONE or meta_type == rr.META_COUNT:
+        return pos
+    if (
+        meta_type == rr.META_INSTANCE_ID
+        or meta_type == rr.META_INT32
+        or meta_type == rr.META_UINT32
+        or meta_type == rr.META_FLOAT
+        or meta_type == rr.META_GFX_RESOURCE_ID
+        or meta_type == rr.META_ENTITY_ID
+    ):
+        pos += 4
+    elif meta_type == rr.META_INT64 or meta_type == rr.META_UINT64 or meta_type == rr.META_DOUBLE:
+        pos += 8
+    elif (
+        meta_type == rr.META_STRING
+        or meta_type == rr.META_STRING16
+        or meta_type == rr.META_BLOB8
+    ):
+        if pos + 4 > size:
+            raise ValueError("truncated metadata")
+        length = struct.unpack_from("<i", data, pos)[0]
+        pos += 4
+        if length < 0:
+            raise ValueError("bad metadata length")
+        pos += length
+        if align:
+            pos = (pos + 3) & ~3
+    elif meta_type == rr.META_VEC3:
+        pos += 12
+    else:
         raise ValueError("unknown metadata type {}".format(meta_type))
+    if pos > size:
+        raise ValueError("truncated metadata")
+    return pos
 
 
 class _ThreadAggregator(object):
@@ -569,6 +608,7 @@ class HotspotReader(object):
         self._index = None
         self._frames = {}
         self._frame_cache = {}
+        self.cache_path = os.path.splitext(raw_path)[0] + ".hotspot_index.json"
 
     # ------------------------------------------------------------- header
 
@@ -648,6 +688,7 @@ class HotspotReader(object):
             "error": index_error,
         }
         self._frame_cache.clear()
+        self._write_index_cache(self._index)
         logger.info(
             "[Unity] hotspot index ready: %d frames, %d markers, %d threads%s",
             len(frames),
@@ -656,10 +697,107 @@ class HotspotReader(object):
             "" if complete else " (incomplete: {})".format(index_error),
         )
 
+    # -------------------------------------------------------- index cache
+
+    def _load_index_cache(self):
+        """Return a cached index for the unchanged raw file, else None."""
+        path = self.cache_path
+        try:
+            stat = os.stat(self.raw_path)
+            if not os.path.isfile(path):
+                return None
+            if os.path.getmtime(path) < stat.st_mtime:
+                return None
+            with open(path, "r", encoding="utf-8") as fp:
+                payload = json.load(fp)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("format") != INDEX_CACHE_FORMAT:
+            return None
+        if payload.get("format_version") != INDEX_CACHE_VERSION:
+            return None
+        if payload.get("source_file") != os.path.basename(self.raw_path):
+            return None
+        if payload.get("source_bytes") != stat.st_size:
+            return None
+        if payload.get("source_mtime_ns") != stat.st_mtime_ns:
+            return None
+        try:
+            index = {
+                "header": payload["header"],
+                "frames": {
+                    int(key): value
+                    for key, value in (payload.get("frames") or {}).items()
+                },
+                "samplers": {
+                    int(key): (value[0], value[1])
+                    for key, value in (payload.get("samplers") or {}).items()
+                },
+                "threads": {
+                    int(key): value
+                    for key, value in (payload.get("threads") or {}).items()
+                },
+                "complete": bool(payload.get("complete", True)),
+                "truncated_offset": payload.get("truncated_offset"),
+                "error": payload.get("error"),
+            }
+            header = index["header"]
+            if not isinstance(header, dict) or "scale" not in header:
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        return index
+
+    def _write_index_cache(self, index):
+        payload = {
+            "format": INDEX_CACHE_FORMAT,
+            "format_version": INDEX_CACHE_VERSION,
+            "source_file": os.path.basename(self.raw_path),
+            "header": index["header"],
+            "frames": {str(key): value for key, value in index["frames"].items()},
+            "samplers": {
+                str(key): [value[0], value[1]]
+                for key, value in index["samplers"].items()
+            },
+            "threads": {
+                str(key): value for key, value in index["threads"].items()
+            },
+            "complete": index.get("complete", True),
+            "truncated_offset": index.get("truncated_offset"),
+            "error": index.get("error"),
+        }
+        tmp_path = self.cache_path + ".tmp"
+        try:
+            stat = os.stat(self.raw_path)
+            payload["source_bytes"] = stat.st_size
+            payload["source_mtime_ns"] = stat.st_mtime_ns
+            with open(tmp_path, "w", encoding="utf-8") as fp:
+                json.dump(payload, fp, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_path, self.cache_path)
+        except (OSError, ValueError) as e:
+            logger.warning("[Unity] cannot write hotspot index cache: %s", e)
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
     def _ensure_index(self):
         with self.lock:
             if self._index is None:
-                self._build_index()
+                cached = self._load_index_cache()
+                if cached is not None:
+                    self._index = cached
+                    self._frame_cache.clear()
+                    logger.info(
+                        "[Unity] hotspot index loaded from cache: %d frames, %d markers, %d threads",
+                        len(cached["frames"]),
+                        len(cached["samplers"]),
+                        len(cached["threads"]),
+                    )
+                else:
+                    self._build_index()
             return self._index
 
     def frames(self):
