@@ -206,3 +206,40 @@ def test_batching_counters_are_mapped():
     }
     for marker, key in expected.items():
         assert RENDER_COUNTERS[marker][0] == key
+
+
+def test_message_split_across_blocks_is_reassembled():
+    """Unity cuts thread streams into 16KB blocks at arbitrary byte positions."""
+    header = _header()
+    global_block = _block(
+        GLOBAL,
+        [_thread_info(MAIN_ID, "Main Thread"), _thread_info(RENDER_ID, "Render Thread"),
+         _sampler(0x6A3, "Draw Calls Count")],
+    )
+    counter = _counter(0x6A3, 321)
+    # Cut in the middle of the metadata value so neither block alone is valid.
+    cut = len(counter) - 3
+    first = _block(RENDER_ID, [_message(122, b"\x00\x10"), counter[:cut]], 1)
+    second = _block(RENDER_ID, [counter[cut:]], 2)
+    parser = RawStatsParser()
+    parser.feed(header + global_block + first + second)
+    snap = parser.snapshot()
+    assert snap["values"]["draw_calls"] == 321
+    assert snap["stats"]["bad"] == 0
+
+
+def test_aux_messages_are_skipped():
+    header = _header()
+    global_block = _block(GLOBAL, [_thread_info(MAIN_ID, "Main Thread"),
+                                   _thread_info(RENDER_ID, "Render Thread")])
+    sampler_block = _block(GLOBAL, [_sampler(0x6A3, "Draw Calls Count")], 1)
+    data_block = _block(
+        RENDER_ID,
+        [_message(120, b"\x00\x10"), _message(122, b"\x00\x10"), _counter(0x6A3, 77)],
+        2,
+    )
+    parser = RawStatsParser()
+    parser.feed(header + global_block + sampler_block + data_block)
+    snap = parser.snapshot()
+    assert snap["values"]["draw_calls"] == 77
+    assert snap["stats"]["bad"] == 0

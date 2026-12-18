@@ -52,6 +52,17 @@ class ProfilerArea:
         }
 
 
+# 实时面板计数器所在的 Category；只勾选部分 Module 时也要保留它们，
+# 否则 Unity 不会上报计数器。全部取消勾选（空列表）时仍关闭全部。
+COUNTER_CATEGORIES: Tuple[str, ...] = (
+    "Scripts",
+    "Render",
+    "Memory",
+    "Internal",
+    "GC",
+    "GPU",
+)
+
 # Unity 2022.3 的 ProfilerArea（枚举名来自 global-metadata.dat），以及
 # ProfilerCategoryActivator / LegacyProfilerAreaUtility 中 Area -> Category 的映射。
 PROFILER_AREAS: Tuple[ProfilerArea, ...] = (
@@ -122,12 +133,21 @@ class UnityProfile:
         return result
 
     def categories_for_areas(self, areas: Iterable[str]) -> List[str]:
-        """把 Area 名称翻译成需要发送给 Player 的 Category 名称（去重、保序）。"""
+        """把 Area 名称翻译成需要发送给 Player 的 Category 名称（去重、保序）。
+
+        实时面板的计数器依赖 Counter 所在 Category 处于启用状态；只勾选部分
+        Module 时也保留这些 Category，避免计数器面板一直为空。
+        """
         wanted = set(areas)
+        if not wanted:
+            return []
         categories = []
         for area in self.areas:
             if area.name in wanted and area.category not in categories:
                 categories.append(area.category)
+        for name in COUNTER_CATEGORIES:
+            if name not in categories:
+                categories.append(name)
         return categories
 
     def to_dict(self) -> dict:

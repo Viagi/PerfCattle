@@ -163,6 +163,13 @@ MSG_CLEANUP_THREAD = 56
 MSG_FLOW_EVENT = 57
 MSG_CATEGORY_INFO = 62
 MSG_CATEGORY_STATE = 63
+# Seen in 2022.3.62 streams between samples: a 2-byte payload, always 0x1000.
+MSG_UNKNOWN_120 = 120
+MSG_UNKNOWN_122 = 122
+AUX_MESSAGE_SIZES = {
+    MSG_UNKNOWN_120: 2,
+    MSG_UNKNOWN_122: 2,
+}
 
 # metadata value types
 META_NONE = 0
@@ -203,6 +210,7 @@ class RawStatsParser(object):
         self.align_enabled = False
         self._samplers = {}
         self._thread_names = {}
+        self._pending = {}
         self._wanted_threads = set()
         self._has_main_thread = False
         self._has_render_thread = False
@@ -331,24 +339,34 @@ class RawStatsParser(object):
     # ------------------------------------------------------------ block
 
     def _parse_block(self, thread_id, block):
-        if thread_id == GLOBAL_THREAD:
-            self._parsed_blocks += 1
-            self._parse_messages(GLOBAL_THREAD, block)
-            return
-        if self._filtering and thread_id not in self._wanted_threads:
-            self._skipped_blocks += 1
-            return
+        # Blocks are arbitrary chunks of a thread's message stream: a message
+        # can be cut at a block boundary, and the next block of the same
+        # thread continues it. Keep the remaining bytes per thread instead of
+        # parsing each block from a message boundary.
+        if thread_id != GLOBAL_THREAD:
+            if self._filtering and thread_id not in self._wanted_threads:
+                self._skipped_blocks += 1
+                return
         self._parsed_blocks += 1
-        self._parse_messages(thread_id, block)
+        pending = self._pending.get(thread_id)
+        if pending is None:
+            pending = bytearray()
+            self._pending[thread_id] = pending
+        pending.extend(block)
+        consumed = self._parse_messages(thread_id, pending)
+        if consumed:
+            del pending[:consumed]
 
     def _parse_messages(self, thread_id, data):
         pos = 0
         size = len(data)
+        msg_start = 0
         unpack_from = struct.unpack_from
         align = self.align_enabled
         advanced = False
         try:
             while pos < size:
+                msg_start = pos
                 if pos + 2 > size:
                     raise _Incomplete()
                 message_type = unpack_from("<H", data, pos)[0]
@@ -405,6 +423,11 @@ class RawStatsParser(object):
                     pos = self._read_thread_info(data, pos)
                 elif message_type == MSG_SAMPLER_INFO:
                     pos = self._read_sampler_info(data, pos)
+                elif message_type in AUX_MESSAGE_SIZES:
+                    payload_size = AUX_MESSAGE_SIZES[message_type]
+                    if pos + payload_size > size:
+                        raise _Incomplete()
+                    pos += payload_size
                 elif message_type == MSG_PROFILER_STATE:
                     if pos + 16 > size:
                         raise _Incomplete()
@@ -509,17 +532,18 @@ class RawStatsParser(object):
                             pos = (pos + 3) & ~3
                 else:
                     raise _UnknownMessage(message_type)
+            return size
         except _Incomplete:
             self._partial_blocks += 1
-            return
+            return msg_start
         except _UnknownMessage as e:
             self._bad_blocks += 1
             self._last_error = "unknown message {}".format(e.message_type)
-            return
+            return size
         except Exception as e:
             self._bad_blocks += 1
             self._last_error = str(e)
-            return
+            return size
 
     # ---------------------------------------------------------- readers
 
@@ -743,6 +767,7 @@ class RawStatsParser(object):
 
     def close(self):
         self._buffer.clear()
+        self._pending.clear()
 
 
 def parse_raw_counters(data):

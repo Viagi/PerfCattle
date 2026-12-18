@@ -189,6 +189,7 @@ class _MessageParser(object):
     def parse(self, thread_id, data, collector, block_offset):
         size = len(data)
         pos = 0
+        msg_start = 0
         unpack_from = struct.unpack_from
         align = self.align
         version = self.version
@@ -200,8 +201,9 @@ class _MessageParser(object):
         on_sampler = getattr(collector, "on_sampler", None)
         try:
             while pos < size:
+                msg_start = pos
                 if pos + 2 > size:
-                    return
+                    return msg_start
                 message_type = unpack_from("<H", data, pos)[0]
                 pos += 2
                 if align:
@@ -209,7 +211,7 @@ class _MessageParser(object):
 
                 if message_type == rr.MSG_FRAME:
                     if pos + 12 > size:
-                        return
+                        return msg_start
                     frame_index, frame_time = unpack_from("<IQ", data, pos)
                     pos += 12
                     on_frame(thread_id, frame_index, frame_time, block_offset)
@@ -218,7 +220,7 @@ class _MessageParser(object):
                     if align:
                         pos = (pos + 3) & ~3
                     if pos + 12 > size:
-                        return
+                        return msg_start
                     sampler_id, sample_time = unpack_from("<IQ", data, pos)
                     pos += 12
                     if on_begin is not None:
@@ -228,7 +230,7 @@ class _MessageParser(object):
                     if align:
                         pos = (pos + 3) & ~3
                     if pos + 12 > size:
-                        return
+                        return msg_start
                     sampler_id, sample_time = unpack_from("<IQ", data, pos)
                     pos += 12
                     if on_end is not None:
@@ -241,7 +243,7 @@ class _MessageParser(object):
                     if align:
                         pos = (pos + 3) & ~3
                     if pos + 16 > size:
-                        return
+                        return msg_start
                     sampler_id, sample_time = unpack_from("<IQ", data, pos)
                     pos += 16
                     if on_begin is not None:
@@ -251,7 +253,7 @@ class _MessageParser(object):
                     if align:
                         pos = (pos + 3) & ~3
                     if pos + 16 > size:
-                        return
+                        return msg_start
                     sampler_id, sample_time = unpack_from("<IQ", data, pos)
                     pos += 16
                     if on_end is not None:
@@ -264,7 +266,7 @@ class _MessageParser(object):
                     if align:
                         pos = (pos + 3) & ~3
                     if pos + 13 > size:
-                        return
+                        return msg_start
                     sampler_id, sample_time = unpack_from("<IQ", data, pos)
                     pos += 12
                     count = data[pos]
@@ -277,22 +279,22 @@ class _MessageParser(object):
                         on_begin(thread_id, sampler_id, sample_time)
                 elif message_type == rr.MSG_GC_ALLOC:
                     if pos + 4 > size:
-                        return
+                        return msg_start
                     size_value = unpack_from("<I", data, pos)[0]
                     pos += 4
                     if on_gc is not None:
                         on_gc(thread_id, size_value)
                 elif message_type == rr.MSG_THREAD_INFO:
                     if pos + 12 > size:
-                        return
+                        return msg_start
                     tid = unpack_from("<Q", data, pos)[0]
                     pos += 8
                     if version >= 538444067:
                         if pos + 8 > size:
-                            return
+                            return msg_start
                         pos += 8
                     if pos + 4 > size:
-                        return
+                        return msg_start
                     pos += 4
                     pos, group = _read_string(data, pos, size, align)
                     pos, name = _read_string(data, pos, size, align)
@@ -300,33 +302,37 @@ class _MessageParser(object):
                         on_thread(tid, name, group)
                 elif message_type == rr.MSG_SAMPLER_INFO:
                     if pos + 8 > size:
-                        return
+                        return msg_start
                     sampler_id = unpack_from("<I", data, pos)[0]
                     flags = unpack_from("<H", data, pos + 4)[0]
                     pos += 8
                     pos, name = _read_string(data, pos, size, align)
                     if pos + 1 > size:
-                        return
+                        return msg_start
                     count = data[pos]
                     pos += 1
                     if align:
                         pos = (pos + 3) & ~3
                     for _ in range(count):
                         if pos + 2 > size:
-                            return
+                            return msg_start
                         pos += 2
                         if align:
                             pos = (pos + 3) & ~3
                         if pos + 4 > size:
-                            return
+                            return msg_start
                         length = unpack_from("<I", data, pos)[0]
                         pos += 4 + length
                         if pos > size:
-                            return
+                            return msg_start
                         if align:
                             pos = (pos + 3) & ~3
                     if on_sampler is not None:
                         on_sampler(sampler_id, name, flags)
+                elif message_type in rr.AUX_MESSAGE_SIZES:
+                    pos += rr.AUX_MESSAGE_SIZES[message_type]
+                    if pos > size:
+                        return msg_start
                 elif message_type == rr.MSG_PROFILER_STATE:
                     pos += 16
                 elif message_type == rr.MSG_METHOD_JIT_INFO:
@@ -352,7 +358,7 @@ class _MessageParser(object):
                     pos += 24
                 elif message_type == rr.MSG_CALLSTACK:
                     if pos + 5 > size:
-                        return
+                        return msg_start
                     frames = data[pos + 4]
                     pos += 5 + 8 * frames
                 elif message_type == rr.MSG_LOCAL_ASYNC_METADATA_ANCHOR:
@@ -370,21 +376,21 @@ class _MessageParser(object):
                     pos += 4
                 elif message_type == rr.MSG_ALL_PROFILER_STATS:
                     if pos + 8 > size:
-                        return
+                        return msg_start
                     pos += 4
                     count = unpack_from("<i", data, pos)[0]
                     pos += 4
                     if count < 0:
-                        return
+                        return msg_start
                     pos += 4 * count
                 elif message_type == rr.MSG_AUDIO_INSTANCE_DATA:
                     for _ in range(3):
                         if pos + 4 > size:
-                            return
+                            return msg_start
                         count = unpack_from("<i", data, pos)[0]
                         pos += 4
                         if count < 0:
-                            return
+                            return msg_start
                         pos += 4 * count
                     pos, _ = _read_string(data, pos, size, align)
                 elif (
@@ -394,22 +400,25 @@ class _MessageParser(object):
                     count = 2 if message_type == rr.MSG_UI_SYSTEM_CANVAS else 3
                     for _ in range(count):
                         if pos + 4 > size:
-                            return
+                            return msg_start
                         length = unpack_from("<i", data, pos)[0]
                         pos += 4
                         if length < 0:
-                            return
+                            return msg_start
                         pos += length
                         if align:
                             pos = (pos + 3) & ~3
                 else:
-                    return
+                    # Unknown message: length is unknown, drop the pending
+                    # buffer for this thread instead of stalling on it.
+                    return size
                 if pos > size:
-                    return
+                    return msg_start
+            return size
         except Exception:
-            # A partial metadata blob or a desynchronized block: drop the
-            # remainder of this block and continue with the next one.
-            return
+            # A partial metadata blob or a desynchronized stream: drop the
+            # remainder of this thread's pending buffer and continue.
+            return size
 
 
 def _read_string(data, pos, size, align):
@@ -650,6 +659,8 @@ class HotspotReader(object):
             collector = _FrameScan(header["main_thread"])
             parser = _MessageParser(header["version"], header["align"])
             offset = fp.tell()
+            pending = {}
+            pending_base = {}
             while True:
                 block_header = fp.read(20)
                 if len(block_header) < 20:
@@ -675,7 +686,21 @@ class HotspotReader(object):
                     truncated_offset = offset
                     index_error = "bad footer signature"
                     break
-                parser.parse(thread_id, data, collector, offset)
+                buffer = pending.get(thread_id)
+                if not buffer:
+                    buffer = bytearray()
+                    pending[thread_id] = buffer
+                    pending_base[thread_id] = offset
+                # Messages can be cut at a block boundary; keep the tail and
+                # parse it with the next block of the same thread.
+                buffer.extend(data)
+                consumed = parser.parse(
+                    thread_id, buffer, collector, pending_base[thread_id]
+                )
+                if consumed:
+                    del buffer[:consumed]
+                    if not buffer:
+                        pending_base.pop(thread_id, None)
                 offset = fp.tell()
         frames = _clean_frames(collector.frames, header["scale"])
         self._index = {
@@ -888,6 +913,8 @@ class HotspotReader(object):
         parser = _MessageParser(header["version"], header["align"])
         with open(self.raw_path, "rb") as fp:
             fp.seek(start_offset)
+            pending = {}
+            pending_base = {}
             while not collector.stop:
                 block_header = fp.read(20)
                 if len(block_header) < 20:
@@ -902,7 +929,19 @@ class HotspotReader(object):
                 if len(data) < length or len(footer) < 8:
                     break
                 offset = fp.tell() - length - 28
-                parser.parse(thread_id, data, collector, offset)
+                buffer = pending.get(thread_id)
+                if not buffer:
+                    buffer = bytearray()
+                    pending[thread_id] = buffer
+                    pending_base[thread_id] = offset
+                buffer.extend(data)
+                consumed = parser.parse(
+                    thread_id, buffer, collector, pending_base[thread_id]
+                )
+                if consumed:
+                    del buffer[:consumed]
+                    if not buffer:
+                        pending_base.pop(thread_id, None)
 
         frame_start = frame_start_raw
         frame_end = frame_end_raw
