@@ -406,6 +406,7 @@ class RawStatsParser(object):
                     pos += 16
                 elif message_type in (
                     MSG_BEGIN_SAMPLE_WITH_METADATA,
+                    MSG_END_SAMPLE_WITH_METADATA,
                     MSG_SAMPLE_WITH_METADATA,
                 ):
                     pos = self._read_sample_with_metadata(thread_id, data, pos)
@@ -665,10 +666,16 @@ class RawStatsParser(object):
             if pos + 4 > size:
                 raise _Incomplete()
             return pos + 4, struct.unpack_from("<i", data, pos)[0]
-        if meta_type in (META_UINT32, META_GFX_RESOURCE_ID, META_ENTITY_ID):
+        if meta_type in (META_UINT32, META_ENTITY_ID):
             if pos + 4 > size:
                 raise _Incomplete()
             return pos + 4, struct.unpack_from("<I", data, pos)[0]
+        if meta_type == META_GFX_RESOURCE_ID:
+            # 8-byte resource id in 2022.3 streams (the validator previously
+            # treated it as 4 bytes and stalled on the next metadata type).
+            if pos + 8 > size:
+                raise _Incomplete()
+            return pos + 8, None
         if meta_type == META_INT64:
             if pos + 8 > size:
                 raise _Incomplete()

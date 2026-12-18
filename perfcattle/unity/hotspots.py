@@ -260,6 +260,7 @@ class _MessageParser(object):
                         on_end(thread_id, sampler_id, sample_time)
                 elif (
                     message_type == rr.MSG_BEGIN_SAMPLE_WITH_METADATA
+                    or message_type == rr.MSG_END_SAMPLE_WITH_METADATA
                     or message_type == rr.MSG_SAMPLE_WITH_METADATA
                 ):
                     pos += 1
@@ -275,7 +276,12 @@ class _MessageParser(object):
                         pos = (pos + 3) & ~3
                     for _ in range(count):
                         pos = _skip_metadata(data, pos, size, align)
-                    if on_begin is not None:
+                    if (
+                        message_type == rr.MSG_END_SAMPLE_WITH_METADATA
+                        and on_end is not None
+                    ):
+                        on_end(thread_id, sampler_id, sample_time)
+                    elif on_begin is not None:
                         on_begin(thread_id, sampler_id, sample_time)
                 elif message_type == rr.MSG_GC_ALLOC:
                     if pos + 4 > size:
@@ -451,11 +457,15 @@ def _skip_metadata(data, pos, size, align):
         or meta_type == rr.META_INT32
         or meta_type == rr.META_UINT32
         or meta_type == rr.META_FLOAT
-        or meta_type == rr.META_GFX_RESOURCE_ID
         or meta_type == rr.META_ENTITY_ID
     ):
         pos += 4
-    elif meta_type == rr.META_INT64 or meta_type == rr.META_UINT64 or meta_type == rr.META_DOUBLE:
+    elif (
+        meta_type == rr.META_INT64
+        or meta_type == rr.META_UINT64
+        or meta_type == rr.META_DOUBLE
+        or meta_type == rr.META_GFX_RESOURCE_ID
+    ):
         pos += 8
     elif (
         meta_type == rr.META_STRING

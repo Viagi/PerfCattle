@@ -243,3 +243,38 @@ def test_aux_messages_are_skipped():
     snap = parser.snapshot()
     assert snap["values"]["draw_calls"] == 77
     assert snap["stats"]["bad"] == 0
+
+
+def test_eight_byte_gfx_metadata_and_end_with_metadata():
+    """2022.3 counter samples carry 8-byte GFX_RESOURCE_ID metadata, and
+    EndSampleWithMetadata must be walked like the other metadata messages."""
+    header = _header()
+    sampler_block = _block(
+        GLOBAL,
+        [_thread_info(MAIN_ID, "Main Thread"), _thread_info(RENDER_ID, "Render Thread")],
+        1,
+    )
+    sampler_block2 = _block(GLOBAL, [_sampler(0x6A3, "Draw Calls Count")], 2)
+    sample_with_meta = _message(
+        44,
+        b"\x00"
+        + struct.pack("<I", 0x777)
+        + struct.pack("<Q", 1000)
+        + b"\x02"
+        + b"\x0c" + b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        + b"\x05" + struct.pack("<Q", 123456),
+    )
+    end_with_meta = _message(
+        43,
+        b"\x00"
+        + struct.pack("<I", 0x777)
+        + struct.pack("<Q", 2000)
+        + b"\x01"
+        + b"\x0c" + b"\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10",
+    )
+    data_block = _block(RENDER_ID, [sample_with_meta, end_with_meta, _counter(0x6A3, 55)], 3)
+    parser = RawStatsParser()
+    parser.feed(header + sampler_block + sampler_block2 + data_block)
+    snap = parser.snapshot()
+    assert snap["values"]["draw_calls"] == 55
+    assert snap["stats"]["bad"] == 0
