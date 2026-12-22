@@ -12,6 +12,21 @@ def make_client():
     return app.test_client()
 
 
+def test_frame_debugger_capture_endpoint_passes_timeout():
+    client = make_client()
+
+    with patch(
+        "perfcattle.view.unity_api.unity_capture.frame_debugger_capture",
+        return_value={"status": 1, "name": "frame_debugger.raw", "size": 17},
+    ) as capture:
+        response = client.get(
+            "/apm/unity/frame-debugger/capture", query_string={"timeout": "4.5"}
+        )
+
+    assert response.json["status"] == 1
+    capture.assert_called_once_with(timeout=4.5)
+
+
 def test_wait_endpoint_arms_then_waits():
     client = make_client()
 

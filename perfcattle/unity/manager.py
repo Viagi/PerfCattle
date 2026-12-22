@@ -445,6 +445,46 @@ class UnityCapture(object):
                 "size": data["size"],
             }
 
+    def frame_debugger_capture(self, timeout=10):
+        """Capture the current Unity FrameDebugger response into the report staging directory."""
+        with self.lock:
+            if not self.available or self.backend is None:
+                return {
+                    "status": 0,
+                    "msg": self.last_error or "unity capture is not running",
+                }
+            if self.mode != "protocol":
+                return {"status": 0, "msg": "FrameDebugger requires the protocol backend"}
+            name = time.strftime("frame_debugger_%Y%m%d_%H%M%S", time.localtime())
+            try:
+                data = self.backend.frame_debugger(name, timeout=timeout)
+            except Exception as e:
+                logger.exception(e)
+                return {"status": 0, "msg": str(e)}
+            self.files.append({"name": data["name"], "size": data["size"]})
+            if data.get("json_name"):
+                self.files.append(
+                    {"name": data["json_name"], "size": data["json_size"]}
+                )
+            logger.info(
+                "[Unity] FrameDebugger saved: {} ({} events, {} messages)".format(
+                    data["file"],
+                    data.get("event_count", 0),
+                    data.get("messages", 0),
+                )
+            )
+            return {
+                "status": 1,
+                "file": data["file"],
+                "name": data["name"],
+                "size": data["size"],
+                "json_file": data.get("json_file"),
+                "json_name": data.get("json_name"),
+                "json_size": data.get("json_size"),
+                "messages": data.get("messages", 0),
+                "event_count": data.get("event_count", 0),
+            }
+
     def apply_options(self, deep_profiling=None, areas=None):
         """在采集过程中修改 Deep Profiling / Profiler Modules。
 

@@ -77,11 +77,21 @@ def test_export_package_includes_unity_files(tmp_path):
     with open(raw_source, "rb") as src, open(unity_dir / "profiler.raw", "wb") as dst:
         dst.write(src.read())
     (unity_dir / "memory_20261023_120000.snapshot").write_bytes(b"\x01\xed\xbc\xfa")
+    (unity_dir / "frame_debugger_20261023_120001.frame-debugger.raw").write_bytes(
+        b"\x07\x00\x00\x00events"
+    )
+    (unity_dir / "frame_debugger_20261023_120001.frame-debugger.json").write_text(
+        json.dumps({"format": "perfcattle-frame-debugger", "events": []}),
+        encoding="utf-8",
+    )
     (unity_dir / "meta.json").write_text(
         json.dumps({"unity_version": "2022.3", "mode": "protocol"}), encoding="utf-8"
     )
 
-    result = ReportPackageExporter(_LogIO(report_dir)).export("Android", scene)
+    exporter = ReportPackageExporter(_LogIO(report_dir))
+    collected = exporter.collect("Android", scene)
+    assert collected["warnings"] == []
+    result = exporter.export("Android", scene)
 
     assert result["status"] == 1
     assert result["package"] is True
@@ -97,6 +107,10 @@ def test_export_package_includes_unity_files(tmp_path):
         assert root + "unity/profiler.raw" in names
         assert root + "unity/profiler.json" in names
         assert root + "unity/memory_20261023_120000.snapshot" in names
+        assert root + "unity/frame_debugger_20261023_120001.frame-debugger.raw" in names
+        assert (
+            root + "unity/frame_debugger_20261023_120001.frame-debugger.json" in names
+        )
         assert root + "unity/meta.json" in names
         assert root + "EXPORT_README.txt" in names
 
@@ -108,12 +122,16 @@ def test_export_package_includes_unity_files(tmp_path):
 
         readme = bundle.read(root + "EXPORT_README.txt").decode("utf-8")
         assert "文件清单" in readme
+        assert "FrameDebugger 原始载荷" in readme
+        assert "FrameDebugger JSON" in readme
         for name in (
             "apm_test.xls",
             "result.json",
             "unity/profiler.raw",
             "unity/profiler.json",
             "unity/memory_20261023_120000.snapshot",
+            "unity/frame_debugger_20261023_120001.frame-debugger.raw",
+            "unity/frame_debugger_20261023_120001.frame-debugger.json",
             "unity/meta.json",
         ):
             assert name in readme

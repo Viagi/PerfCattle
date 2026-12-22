@@ -15,7 +15,9 @@ ZIP 内固定有一层与包同名的根目录，解压时不会把文件散落�
             manifest.json           包内清单（路径相对 ZIP 根）
             unity/profiler.raw      Unity Profiler 原始二进制流
             unity/profiler.json     Unity Profiler 离线 JSON（不依赖 Unity）
-            unity/memory_*.snapshot Memory Profiler 快照（二进制）
+            unity/memory_*.snapshot MemoryProfiler 快照（二进制）
+            unity/frame_debugger_*.frame-debugger.raw FrameDebugger 消息原始载荷（已省略重复预览像素）
+            unity/frame_debugger_*.frame-debugger.json FrameDebugger 当前帧渲染事件与详情 JSON
             unity/meta.json         Unity 采集元信息
 
 对比导出（``/apm/export/compare``）在此基础上生成一份对比汇总，并把每份
@@ -86,6 +88,8 @@ Unity 采集文件。下面按包内实际文件逐一说明。
 - unity/profiler.raw：用与采集时相同或更新的 Unity 版本打开 Unity Profiler，
   再导入该文件。
 - unity/memory_*.snapshot：用 Unity Memory Profiler 打开。
+- unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（已省略每个事件重复的预览像素）。
+- unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件与渲染详情 JSON，可直接交给 AI 分析。
 - .json：用任意文本编辑器或脚本读取，不需要安装 Unity。
 
 JSON 说明
@@ -126,6 +130,8 @@ ZIP 内所有文件都位于 {root} 下，直接解压即可，不会散落到�
 - scenes/<scene>/<scene>.xls：该报告的完整性能数据。
 - scenes/<scene>/unity/profiler.raw：Unity Profiler 原始流，用 Unity Profiler 打开。
 - scenes/<scene>/unity/memory_*.snapshot：用 Unity Memory Profiler 打开。
+- scenes/<scene>/unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（预览像素已省略）。
+- scenes/<scene>/unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件与渲染详情 JSON。
 
 说明
 ----
@@ -166,7 +172,11 @@ def _describe_member(relative):
     if name == "meta.json":
         return "Unity 采集元信息", "Unity 版本、采集模式、Profiler Modules 等"
     if lower.endswith(".raw"):
+        if "frame-debugger" in lower:
+            return "FrameDebugger 原始载荷", "Unity PlayerConnection 返回的帧调试消息；已省略重复的预览像素"
         return "Unity Profiler 原始流", "可用 Unity Profiler 打开，含 Counters / Callstack / 对象元数据"
+    if lower.endswith(".frame-debugger.json"):
+        return "FrameDebugger JSON", "当前帧事件顺序、Shader/Pass、网格、渲染目标与状态，可由 AI 直接分析"
     if lower.endswith(".snapshot"):
         return "Memory Profiler 快照", "可用 Unity Memory Profiler 打开"
     if lower.endswith(".json"):
@@ -387,14 +397,23 @@ class ReportPackageExporter(object):
         scene_dir = self._scene_dir(scene)
         xls_path = self.excel_exporter.export_excel(platform=platform, scene=scene)
         unity_dir = os.path.join(scene_dir, "unity")
-        raw_files = self._files(unity_dir, ".raw")
+        all_raw_files = self._files(unity_dir, ".raw")
+        frame_debugger_raws = [
+            path
+            for path in all_raw_files
+            if path.lower().endswith(".frame-debugger.raw")
+        ]
+        raw_files = [path for path in all_raw_files if path not in frame_debugger_raws]
+        frame_debugger_jsons = self._files(unity_dir, ".frame-debugger.json")
         snapshots = self._files(unity_dir, ".snapshot")
-        has_unity = bool(raw_files or snapshots)
+        has_unity = bool(
+            raw_files or snapshots or frame_debugger_raws or frame_debugger_jsons
+        )
 
         warnings = []
         json_files = []
         meta_path = os.path.join(unity_dir, "meta.json")
-        if has_unity:
+        if raw_files:
             meta = self._read_json(meta_path)
             for raw_path in raw_files:
                 json_path = self._export_unity_json(
@@ -417,6 +436,8 @@ class ReportPackageExporter(object):
             members.append(frame_cache)
         members.extend(raw_files)
         members.extend(snapshots)
+        members.extend(frame_debugger_raws)
+        members.extend(frame_debugger_jsons)
         members = self._dedupe(members)
 
         return {
@@ -427,7 +448,10 @@ class ReportPackageExporter(object):
             "members": members,
             "unity_files": [
                 os.path.relpath(path, scene_dir).replace(os.sep, "/")
-                for path in raw_files + snapshots
+                for path in raw_files
+                + snapshots
+                + frame_debugger_raws
+                + frame_debugger_jsons
             ],
             "json_files": [
                 os.path.relpath(path, scene_dir).replace(os.sep, "/")

@@ -372,6 +372,13 @@ PerfCattle - Application Performance Monitoring
                     {% if lan == 'cn' %} 抓取 {% else %} CAPTURE {% endif %}
                 </span>
             </a>
+            <a class="dropdown-item" style="margin-top: 10px;" onclick="unityFrameDebuggerCapture()">
+                <svg class="icon me-2" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M7 8h10M7 12h6M7 16h8"></path></svg>
+                FrameDebugger
+                <span class="ms-auto badge bg-secondary cursor-pointer" id="unity-frame-debugger" role="button">
+                    {% if lan == 'cn' %} 抓取 {% else %} CAPTURE {% endif %}
+                </span>
+            </a>
 
             <a class="dropdown-item" style="margin-top: 10px;" href="/apm/unity/helper">
                 <svg class="icon me-2" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3v11"></path><path d="M7.5 9.5L12 14l4.5-4.5"></path><path d="M4 17.5V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1.5"></path></svg>
@@ -4433,6 +4440,41 @@ PerfCattle - Application Performance Monitoring
                 }
             },
             error: function(error){ SwalServerError(error); }
+        });
+    }
+
+    function unityFrameDebuggerCapture(){
+        if(!unityRunning){
+            SwalOperationError(uiText('请先启动 Unity 采集', 'Start Unity capture first'), 3000);
+            return;
+        }
+        $.ajax({
+            url: Host + "/apm/unity/frame-debugger/capture",
+            type: "GET",
+            async: true,
+            cache: false,
+            timeout: 600000,
+            beforeSend: function(){
+                SwalLoading('FrameDebugger', uiText('正在捕获当前帧渲染信息...（事件较多时需要 1-3 分钟）', 'Capturing current frame rendering data... (can take 1-3 minutes)'));
+            },
+            success: function(data){
+                swal.close();
+                if(data['status']==1){
+                    var text = data['name'];
+                    if(data['event_count'] !== undefined){
+                        text += ' (' + data['event_count'] + uiText(' 个事件', ' events') + ')';
+                    }else if(data['messages'] !== undefined){
+                        text += ' (' + data['messages'] + ' messages)';
+                    }
+                    SwalFire('success', 'FrameDebugger', text, 5000);
+                }else{
+                    SwalFire('error', 'FrameDebugger', data['msg'] || 'capture failed', 6000);
+                }
+            },
+            error: function(error){
+                swal.close();
+                SwalServerError(error);
+            }
         });
     }
 

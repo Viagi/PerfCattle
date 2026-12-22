@@ -26,6 +26,7 @@ FEATURE_OBJECT_MEMORY_PROFILE = "object_memory_profile"
 FEATURE_INSTRUMENTABLE_FUNCTIONS = "instrumentable_functions"
 FEATURE_FUNCTION_CALLEES = "function_callees"
 FEATURE_AUDIO_CAPTURE_FLAGS = "audio_capture_flags"
+FEATURE_FRAME_DEBUGGER = "frame_debugger"
 
 
 @dataclass(frozen=True)
@@ -93,12 +94,19 @@ class UnityProfile:
     features: FrozenSet[str]
     profiler: Dict[str, str]
     snapshot: Dict[str, str]
+    frame_debugger: Dict[str, str]
     notes: str = ""
     areas: Tuple[ProfilerArea, ...] = ()
 
     def message(self, group: str, name: str) -> str:
         """返回 32 位十六进制消息 ID；缺失时给出明确错误。"""
-        table = self.profiler if group == "profiler" else self.snapshot
+        table = {
+            "profiler": self.profiler,
+            "snapshot": self.snapshot,
+            "frame_debugger": self.frame_debugger,
+        }.get(group)
+        if table is None:
+            raise KeyError("Unity {} has no message group '{}'".format(self.label, group))
         try:
             return table[name]
         except KeyError:
@@ -159,6 +167,7 @@ class UnityProfile:
             "profiler_stream": self.supports(FEATURE_PROFILER_STREAM),
             "memory_snapshot": self.supports(FEATURE_MEMORY_SNAPSHOT),
             "deep_profiling": self.supports(FEATURE_DEEP_PROFILING),
+            "frame_debugger": self.supports(FEATURE_FRAME_DEBUGGER),
             "enabled_categories": self.supports(FEATURE_ENABLED_CATEGORIES),
             "areas": [area.to_dict() for area in self.areas],
             "notes": self.notes,
@@ -184,6 +193,7 @@ UNITY_2022_3 = UnityProfile(
             FEATURE_INSTRUMENTABLE_FUNCTIONS,
             FEATURE_FUNCTION_CALLEES,
             FEATURE_AUDIO_CAPTURE_FLAGS,
+            FEATURE_FRAME_DEBUGGER,
         }
     ),
     profiler={
@@ -207,6 +217,10 @@ UNITY_2022_3 = UnityProfile(
         "chunk": "edcadf462a69df81547ff4f30a52530c",
         "end": "80491b35c7645ea780edbe7c1d834138",
         "terminate": "249d2ef8bbc643e1808e45b25a5418b8",
+    },
+    frame_debugger={
+        "editor_to_player": "035c0cae2e03494894aabe3955d4bf43",
+        "player_to_editor": "8f448ceb744d42ba80a854f56e43b77e",
     },
     notes=(
         "Verified on Unity 2022.3.62f2, Android IL2CPP player, "

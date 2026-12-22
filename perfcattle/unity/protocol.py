@@ -39,6 +39,41 @@ MAGIC = 0x67A54E8F
 MAX_PAYLOAD = 0x10000000
 PROFILER_PORT_RANGE = range(55000, 55512)
 
+# UnityEditorInternal.FrameDebuggerInternal.FrameEventType values from 2022.3.
+FRAME_EVENT_TYPE_NAMES = {
+    0: "ClearNone",
+    1: "ClearColor",
+    2: "ClearDepth",
+    3: "ClearColorDepth",
+    4: "ClearStencil",
+    5: "ClearColorStencil",
+    6: "ClearDepthStencil",
+    7: "ClearAll",
+    8: "SetRenderTarget",
+    9: "ResolveRT",
+    10: "ResolveDepth",
+    11: "GrabIntoRT",
+    12: "StaticBatch",
+    13: "DynamicBatch",
+    14: "Mesh",
+    15: "DynamicGeometry",
+    16: "GLDraw",
+    17: "SkinOnGPU",
+    18: "DrawProcedural",
+    19: "DrawProceduralIndirect",
+    20: "DrawProceduralIndexed",
+    21: "DrawProceduralIndexedIndirect",
+    22: "ComputeDispatch",
+    23: "RayTracingDispatch",
+    24: "PluginEvent",
+    25: "InstancedMesh",
+    26: "BeginSubpass",
+    27: "SRPBatch",
+    28: "HierarchyLevelBreak",
+    29: "HybridBatch",
+    30: "ConfigureFoveatedRendering",
+}
+
 # CaptureFlags: ManagedObjects | NativeObjects | NativeAllocations |
 # NativeAllocationSites | NativeStackTraces
 DEFAULT_CAPTURE_FLAGS = 31
@@ -95,15 +130,17 @@ def read_frame(sock, timeout):
     length = struct.unpack_from("<I", header, 20)[0]
     if length > MAX_PAYLOAD:
         raise UnityProtocolError("frame too large: {}".format(length))
-    payload = b""
-    while len(payload) < length:
-        chunk = sock.recv(min(1 << 16, length - len(payload)))
+    chunks = []
+    remaining = length
+    while remaining > 0:
+        chunk = sock.recv(min(1 << 20, remaining))
         if not chunk:
             # The peer closed mid-frame. Do not return a short frame, which
             # would silently truncate profiler.raw while still looking valid.
             raise UnityProtocolError("frame payload truncated")
-        payload += chunk
-    return Frame(header[4:20], payload)
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return Frame(header[4:20], b"".join(chunks))
 
 
 def build_packet(guid_hex, payload=b""):
@@ -113,6 +150,443 @@ def build_packet(guid_hex, payload=b""):
         + struct.pack("<I", len(payload))
         + payload
     )
+
+
+def frame_debugger_payload(command, value=None):
+    """Build the Unity 2022.3 FrameDebugger command payload.
+
+    Commands verified from Unity 2022.3.62f1 libunity.so:
+    0 = enable, 1 = disable, 2 = set draw call limit (one int),
+    3 = set render target display options (handled separately).
+    """
+    if command not in (0, 1, 2, 3):
+        raise ValueError("unsupported FrameDebugger command: {}".format(command))
+    if command in (0, 1) and value is not None:
+        raise ValueError("FrameDebugger command {} takes no value".format(command))
+    if command in (2, 3) and value is None:
+        raise ValueError("FrameDebugger command {} requires a value".format(command))
+    payload = struct.pack("<II", 21, command)
+    if value is not None:
+        payload += struct.pack("<I", value)
+    return payload
+
+
+class _WireReader(object):
+    """Read the aligned little-endian fields written by ConnectionDataWriter."""
+
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def _take(self, size):
+        if size < 0 or self.pos + size > len(self.data):
+            raise UnityProtocolError("FrameDebugger message truncated")
+        start = self.pos
+        self.pos += size
+        return self.data[start:self.pos]
+
+    def skip(self, size):
+        self._take(size)
+
+    def align4(self):
+        padding = (-self.pos) % 4
+        if padding:
+            self._take(padding)
+
+    def u32(self):
+        return struct.unpack("<I", self._take(4))[0]
+
+    def i32(self):
+        return struct.unpack("<i", self._take(4))[0]
+
+    def f32(self):
+        return struct.unpack("<f", self._take(4))[0]
+
+    def u16(self):
+        return struct.unpack("<H", self._take(2))[0]
+
+    def u8(self):
+        return self._take(1)[0]
+
+    def boolean(self):
+        return bool(self.u8())
+
+    def string(self):
+        self.align4()
+        size = self.u32()
+        return self._take(size).decode("utf-8", "replace")
+
+    def vec3(self):
+        return [self.f32() for _ in range(3)]
+
+
+def parse_frame_debugger_message(payload):
+    """Decode the common protocol header used by Unity FrameDebugger messages."""
+    if len(payload) < 8:
+        raise UnityProtocolError("FrameDebugger message header truncated")
+    version, message_type = struct.unpack_from("<II", payload)
+    if version != 21:
+        raise UnityProtocolError(
+            "unsupported FrameDebugger protocol version {}".format(version)
+        )
+    kinds = {5: "event_list", 6: "event_detail"}
+    if message_type not in kinds:
+        raise UnityProtocolError(
+            "unsupported FrameDebugger message type {}".format(message_type)
+        )
+    return {
+        "protocol_version": version,
+        "message_type": message_type,
+        "kind": kinds[message_type],
+        "payload": payload[8:],
+    }
+
+
+def parse_frame_debugger_event_list(payload):
+    """Parse a player-to-editor type 5 event-list message."""
+    message = parse_frame_debugger_message(payload)
+    if message["kind"] != "event_list":
+        raise UnityProtocolError("expected FrameDebugger event list")
+    reader = _WireReader(message["payload"])
+    frame_hash = reader.u32()
+    draw_call_limit = reader.u32()
+    total_draw_calls = reader.u32()
+    event_count = reader.u32()
+    events = []
+    for index in range(event_count):
+        name = reader.string()
+        event_type = reader.u32()
+        events.append(
+            {
+                "index": index,
+                "name": name,
+                "type": event_type,
+                "type_name": FRAME_EVENT_TYPE_NAMES.get(
+                    event_type, "Unknown({})".format(event_type)
+                ),
+            }
+        )
+    return {
+        "frame_hash": frame_hash,
+        "draw_call_limit": draw_call_limit,
+        "total_draw_calls": total_draw_calls,
+        "event_count": event_count,
+        "events": events,
+    }
+
+
+def _parse_shader_info(reader):
+    counts = [reader.u32() for _ in range(6)]
+    keyword_count, float_count, int_count, vector_count, matrix_count, texture_count = counts
+
+    keywords = []
+    for _ in range(keyword_count):
+        name = reader.string()
+        reader.align4()
+        keywords.append(
+            {
+                "name": name,
+                "flags": reader.u32(),
+                "global": reader.boolean(),
+                "dynamic": reader.boolean(),
+            }
+        )
+
+    floats = []
+    for _ in range(float_count):
+        name = reader.string()
+        reader.align4()
+        floats.append({"name": name, "flags": reader.u32(), "value": reader.f32()})
+
+    ints = []
+    for _ in range(int_count):
+        name = reader.string()
+        reader.align4()
+        ints.append({"name": name, "flags": reader.u32(), "value": reader.i32()})
+
+    vectors = []
+    for _ in range(vector_count):
+        name = reader.string()
+        reader.align4()
+        flags = reader.u32()
+        vectors.append(
+            {"name": name, "flags": flags, "value": [reader.f32() for _ in range(4)]}
+        )
+
+    matrices = []
+    for _ in range(matrix_count):
+        name = reader.string()
+        reader.align4()
+        flags = reader.u32()
+        matrices.append(
+            {"name": name, "flags": flags, "value": [reader.f32() for _ in range(16)]}
+        )
+
+    textures = []
+    for _ in range(texture_count):
+        name = reader.string()
+        reader.align4()
+        flags = reader.u32()
+        texture_name = reader.string()
+        textures.append(
+            {"name": name, "flags": flags, "texture_name": texture_name}
+        )
+
+    return {
+        "counts": {
+            "keywords": keyword_count,
+            "floats": float_count,
+            "ints": int_count,
+            "vectors": vector_count,
+            "matrices": matrix_count,
+            "textures": texture_count,
+        },
+        "keywords": keywords,
+        "floats": floats,
+        "ints": ints,
+        "vectors": vectors,
+        "matrices": matrices,
+        "textures": textures,
+    }
+
+
+def _parse_mesh(reader):
+    name = reader.string()
+    reader.align4()
+    vertex_count = reader.u32()
+    result = {"name": name, "vertex_count": vertex_count}
+    if vertex_count == 0:
+        return result
+    # Raw vertex positions are kept in the .raw capture; the JSON stores counts
+    # so one frame with thousands of vertices remains cheap to analyse.
+    reader.skip(vertex_count * 12)
+    index_format = reader.u32()
+    submesh_count = reader.u32()
+    submeshes = []
+    index_size = 4 if index_format == 1 else 2
+    for _ in range(submesh_count):
+        index_count = reader.u32()
+        first_index = reader.u32()
+        reader.skip(index_count * index_size)
+        submeshes.append(
+            {"index_count": index_count, "first_index": first_index}
+        )
+    result.update(
+        {
+            "index_format": "uint32" if index_format == 1 else "uint16",
+            "submesh_count": submesh_count,
+            "submeshes": submeshes,
+        }
+    )
+    return result
+
+
+def parse_frame_debugger_event_detail(payload):
+    """Parse a player-to-editor type 6 event-detail message."""
+    message = parse_frame_debugger_message(payload)
+    if message["kind"] != "event_detail":
+        raise UnityProtocolError("expected FrameDebugger event detail")
+    reader = _WireReader(message["payload"])
+
+    strings = [reader.string() for _ in range(11)]
+    reader.align4()
+
+    frame_event_index = reader.i32()
+    vertex_count = reader.u32()
+    index_count = reader.u32()
+    instance_count = reader.u32()
+    draw_call_count = reader.u32()
+    sub_shader_index = reader.u32()
+    shader_pass_index = reader.u32()
+
+    compute_values = [reader.u32() for _ in range(6)]
+    ray_values = [reader.u32() for _ in range(6)]
+    mesh_subset = reader.i32()
+    render_target_values = [reader.u32() for _ in range(10)]
+    clear_color = [reader.f32() for _ in range(4)]
+    render_target_clear_depth = reader.f32()
+    render_target_clear_stencil = reader.u32()
+    render_target_count = reader.u32()
+    render_target_has_depth_texture = reader.boolean()
+    render_target_memoryless = reader.boolean()
+    render_target_is_back_buffer = reader.boolean()
+
+    preview_width = reader.u32()
+    preview_height = reader.u32()
+    if preview_width and preview_height:
+        reader.skip(preview_width * preview_height * 4)
+
+    reader.align4()
+    state_flag = reader.boolean()
+    per_render_target_blend = reader.boolean()
+    reader.align4()
+    blend_count = 8 if per_render_target_blend else 1
+    blend_states = []
+    for _ in range(blend_count):
+        blend_states.append(
+            {
+                "write_mask": reader.u8(),
+                "src_blend": reader.u8(),
+                "dst_blend": reader.u8(),
+                "src_blend_alpha": reader.u8(),
+                "dst_blend_alpha": reader.u8(),
+                "blend_op": reader.u8(),
+                "blend_op_alpha": reader.u8(),
+            }
+        )
+    reader.align4()
+
+    raster_cull_mode = reader.u32()
+    raster_depth_bias = reader.i32()
+    raster_slope_scaled_depth_bias = reader.f32()
+    raster_depth_clip = reader.boolean()
+    raster_conservative = reader.boolean()
+    depth_write = reader.boolean()
+    depth_func = reader.u8()
+    reader.align4()
+
+    stencil_enable = reader.boolean()
+    stencil_read_mask = reader.u8()
+    stencil_write_mask = reader.u8()
+    stencil_padding = reader.u8()
+    stencil_values = [reader.u8() for _ in range(8)]
+    stencil_ref = reader.u32()
+    clear_values = [reader.f32() for _ in range(5)]
+    clear_stencil = reader.u32()
+    batch_break_cause = reader.u32()
+
+    shader_info = _parse_shader_info(reader)
+    mesh = _parse_mesh(reader)
+
+    return {
+        "render_target_name": strings[0],
+        "original_shader_name": strings[1],
+        "real_shader_name": strings[2],
+        "pass_light_mode": strings[3],
+        "pass_name": strings[4],
+        "compute_shader_name": strings[5],
+        "compute_shader_kernel_name": strings[6],
+        "ray_tracing_shader_name": strings[7],
+        "ray_tracing_shader_ray_gen_shader_name": strings[8],
+        "ray_tracing_shader_pass_name": strings[9],
+        "ray_tracing_shader_acceleration_structure_name": strings[10],
+        "frame_event_index": frame_event_index,
+        "vertex_count": vertex_count,
+        "index_count": index_count,
+        "instance_count": instance_count,
+        "draw_call_count": draw_call_count,
+        "sub_shader_index": sub_shader_index,
+        "shader_pass_index": shader_pass_index,
+        "compute_shader": {
+            "thread_groups": compute_values[:3],
+            "group_size": compute_values[3:],
+        },
+        "ray_tracing_shader": {
+            "max_recursion_depth": ray_values[0],
+            "width": ray_values[1],
+            "height": ray_values[2],
+            "depth": ray_values[3],
+            "miss_shader_count": ray_values[4],
+            "callable_shader_count": ray_values[5],
+        },
+        "mesh_subset": mesh_subset,
+        "render_target": {
+            "width": render_target_values[0],
+            "height": render_target_values[1],
+            "format": render_target_values[2],
+            "dimension": render_target_values[3],
+            "cubemap_face": render_target_values[4],
+            "foveated_rendering_mode": render_target_values[5],
+            "load_action": render_target_values[6],
+            "store_action": render_target_values[7],
+            "depth_load_action": render_target_values[8],
+            "depth_store_action": render_target_values[9],
+        },
+        "render_target_clear_color": clear_color,
+        "render_target_clear_depth": render_target_clear_depth,
+        "render_target_clear_stencil": render_target_clear_stencil,
+        "render_target_count": render_target_count,
+        "render_target_has_depth_texture": render_target_has_depth_texture,
+        "render_target_memoryless": render_target_memoryless,
+        "render_target_is_back_buffer": render_target_is_back_buffer,
+        "render_target_preview": {
+            "width": preview_width,
+            "height": preview_height,
+            "has_pixels": bool(preview_width and preview_height),
+        },
+        "state_flags": {
+            "state_flag": state_flag,
+            "per_render_target_blend": per_render_target_blend,
+        },
+        "blend_state": blend_states[0],
+        "blend_states": blend_states,
+        "raster_state": {
+            "cull_mode": raster_cull_mode,
+            "depth_bias": raster_depth_bias,
+            "slope_scaled_depth_bias": raster_slope_scaled_depth_bias,
+            "depth_clip": raster_depth_clip,
+            "conservative": raster_conservative,
+        },
+        "depth_state": {"depth_write": depth_write, "depth_func": depth_func},
+        "stencil_state": {
+            "enable": stencil_enable,
+            "read_mask": stencil_read_mask,
+            "write_mask": stencil_write_mask,
+            "padding": stencil_padding,
+            "func_front": stencil_values[0],
+            "pass_op_front": stencil_values[1],
+            "fail_op_front": stencil_values[2],
+            "zfail_op_front": stencil_values[3],
+            "func_back": stencil_values[4],
+            "pass_op_back": stencil_values[5],
+            "fail_op_back": stencil_values[6],
+            "zfail_op_back": stencil_values[7],
+        },
+        "stencil_ref": stencil_ref,
+        "clear_color": clear_values[:4],
+        "clear_depth": clear_values[4],
+        "clear_stencil": clear_stencil,
+        "batch_break_cause": batch_break_cause,
+        "shader_info": shader_info,
+        "mesh": mesh,
+    }
+
+
+def _compact_frame_debugger_payload(payload):
+    """Drop redundant screenshot pixels from a detail message.
+
+    Unity sends the full RGBA render-target screenshot inside every event
+    detail (often >10 MB per event). The text/state details are useful, the
+    repeated pixels are not, so the archived raw message keeps every other
+    byte and replaces the preview block with width=0, height=0.
+    """
+    if len(payload) < 8:
+        return payload
+    version, message_type = struct.unpack_from("<II", payload)
+    if version != 21 or message_type != 6:
+        return payload
+    body = payload[8:]
+    reader = _WireReader(body)
+    try:
+        for _ in range(11):
+            reader.string()
+        reader.align4()
+        reader.skip(30 * 4)  # draw metadata + compute + ray tracing + render target ints
+        reader.skip(5 * 4)   # render target clear color/depth
+        reader.skip(2 * 4)   # clear stencil + render target count
+        reader.skip(3)       # render target flags
+        width_pos = reader.pos
+        width = reader.u32()
+        height = reader.u32()
+        if not width or not height:
+            return payload
+        pixel_size = width * height * 4
+        if pixel_size > len(body) - reader.pos:
+            return payload
+    except UnityProtocolError:
+        return payload
+    compact = body[:width_pos] + struct.pack("<II", 0, 0) + body[reader.pos + pixel_size:]
+    return struct.pack("<II", version, message_type) + compact
 
 
 class UnityPlayerInfo(object):
@@ -196,6 +670,11 @@ class UnityProtocolSession(object):
         self._stream_bytes = 0
         self._snap_lock = threading.Lock()
         self._snap_state = None
+        self._frame_debugger_lock = threading.Lock()
+        self._frame_debugger_cond = threading.Condition(self._frame_debugger_lock)
+        self._frame_debugger_active = False
+        self._frame_debugger_frames = []
+        self.frame_debugger_frames = self._frame_debugger_frames
         self._error = None
         self._truncated = False
         self._last_snapshot = None
@@ -286,7 +765,9 @@ class UnityProtocolSession(object):
                 candidates.append(port)
         if candidates:
             base = [p for p in candidates if 55000 <= p <= 55010]
-            return min(base) if base else min(candidates)
+            # Unity can leave an older listener open while the active Player
+            # uses the next port. Prefer the newest listener for this UID.
+            return max(base) if base else max(candidates)
         return 55000
 
     # ---------------------------------------------------------- attach
@@ -626,6 +1107,10 @@ class UnityProtocolSession(object):
         chunk = guid_from_hex(profile.message("snapshot", "chunk"))
         end = guid_from_hex(profile.message("snapshot", "end"))
         terminate = guid_from_hex(profile.message("snapshot", "terminate"))
+        frame_debugger = (
+            guid_from_hex(profile.message("frame_debugger", "player_to_editor"))
+            if profile.supports("frame_debugger") else None
+        )
         while self._running:
             try:
                 ready, _, _ = select.select([self.sock], [], [], 0.5)
@@ -664,6 +1149,8 @@ class UnityProtocolSession(object):
                 self._on_snapshot_frame(
                     frame.guid, frame.payload, begin, chunk, end, terminate
                 )
+            elif frame_debugger is not None and frame.guid == frame_debugger:
+                self._on_frame_debugger_frame(frame.payload)
         self._running = False
 
     def _on_snapshot_frame(self, guid, payload, begin, chunk, end, terminate):
@@ -678,6 +1165,178 @@ class UnityProtocolSession(object):
                 state["chunks"] += 1
             elif guid in (end, terminate):
                 state["done"].set()
+
+    def _frame_debugger_guid(self):
+        return self.profile.message("frame_debugger", "editor_to_player")
+
+    def _send_frame_debugger_command(self, command, value=None):
+        self._send(
+            build_packet(
+                self._frame_debugger_guid(),
+                frame_debugger_payload(command, value),
+            )
+        )
+
+    def capture_frame_debugger(self, path=None, timeout=10):
+        if not self.sock or self.profile is None:
+            raise UnityProtocolError("not connected")
+        if not self.profile.supports("frame_debugger"):
+            raise UnityProtocolError("FrameDebugger is not supported by this Unity profile")
+        if not path:
+            raise UnityProtocolError("FrameDebugger capture path is required")
+        with self._frame_debugger_cond:
+            if self._frame_debugger_active:
+                raise UnityProtocolError("FrameDebugger capture is already running")
+            self._frame_debugger_active = True
+            self._frame_debugger_frames = []
+            self.frame_debugger_frames = self._frame_debugger_frames
+
+        cursor = 0
+        pending_details = {}
+        event_list = None
+        target_hash = None
+        latest_hash = None
+
+        def next_frame(deadline):
+            nonlocal cursor
+            with self._frame_debugger_cond:
+                while cursor >= len(self._frame_debugger_frames):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    self._frame_debugger_cond.wait(remaining)
+                frame = self._frame_debugger_frames[cursor]
+                cursor += 1
+                return frame
+
+        def remember_detail(raw, expected_index=None):
+            detail = parse_frame_debugger_event_detail(raw)
+            if latest_hash != target_hash:
+                return False
+            index = detail["frame_event_index"]
+            if not 0 <= index < event_list["event_count"]:
+                return False
+            pending_details.setdefault(index, detail)
+            return index == expected_index
+
+        try:
+            self._send_frame_debugger_command(0)
+            deadline = time.monotonic() + timeout
+            while event_list is None:
+                raw = next_frame(deadline)
+                if raw is None:
+                    raise UnityProtocolError(
+                        "FrameDebugger timed out waiting for player data"
+                    )
+                message = parse_frame_debugger_message(raw)
+                if message["kind"] == "event_list":
+                    event_list = parse_frame_debugger_event_list(raw)
+                    target_hash = event_list["frame_hash"]
+                    latest_hash = target_hash
+                # Details before the first list have no frame identity and are
+                # discarded; the player will resend one after a limit change.
+
+            for event in event_list["events"]:
+                index = event["index"]
+                if index in pending_details:
+                    continue
+                request_deadline = time.monotonic() + timeout
+                while index not in pending_details:
+                    if time.monotonic() >= request_deadline:
+                        raise UnityProtocolError(
+                            "FrameDebugger event {} detail timed out".format(index)
+                        )
+                    if latest_hash != target_hash:
+                        raw = next_frame(request_deadline)
+                        if raw is None:
+                            raise UnityProtocolError(
+                                "FrameDebugger event {} detail timed out".format(index)
+                            )
+                        message = parse_frame_debugger_message(raw)
+                        if message["kind"] == "event_list":
+                            latest_hash = parse_frame_debugger_event_list(raw)[
+                                "frame_hash"
+                            ]
+                        elif message["kind"] == "event_detail":
+                            remember_detail(raw)
+                        continue
+
+                    self._send_frame_debugger_command(2, index + 1)
+                    while index not in pending_details and latest_hash == target_hash:
+                        raw = next_frame(request_deadline)
+                        if raw is None:
+                            raise UnityProtocolError(
+                                "FrameDebugger event {} detail timed out".format(index)
+                            )
+                        message = parse_frame_debugger_message(raw)
+                        if message["kind"] == "event_list":
+                            latest_hash = parse_frame_debugger_event_list(raw)[
+                                "frame_hash"
+                            ]
+                        elif message["kind"] == "event_detail":
+                            remember_detail(raw, expected_index=index)
+        finally:
+            try:
+                self._send_frame_debugger_command(1)
+            except (OSError, UnityProtocolError):
+                pass
+            with self._frame_debugger_cond:
+                self._frame_debugger_active = False
+
+        with self._frame_debugger_cond:
+            frames = list(self._frame_debugger_frames)
+        if not frames:
+            raise UnityProtocolError("FrameDebugger returned no player data")
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(path, "wb") as fp:
+            seen_lists = set()
+            written = 0
+            for payload in frames:
+                if len(payload) >= 8 and struct.unpack_from("<I", payload, 4)[0] == 5:
+                    info = parse_frame_debugger_event_list(payload)
+                    key = (
+                        info["frame_hash"],
+                        info["event_count"],
+                        info["total_draw_calls"],
+                    )
+                    if key in seen_lists:
+                        continue
+                    seen_lists.add(key)
+                fp.write(struct.pack("<I", len(payload)))
+                fp.write(payload)
+                written += 1
+
+        events = []
+        for event in event_list["events"]:
+            index = event["index"]
+            events.append(
+                {
+                    "index": index,
+                    "name": event["name"],
+                    "type": event["type"],
+                    "type_name": event.get("type_name"),
+                    "detail": pending_details.get(index),
+                }
+            )
+        return {
+            "path": path,
+            "size": os.path.getsize(path),
+            "messages": written,
+            "protocol_version": 21,
+            "frame_hash": event_list["frame_hash"],
+            "draw_call_limit": event_list["draw_call_limit"],
+            "total_draw_calls": event_list["total_draw_calls"],
+            "event_count": event_list["event_count"],
+            "events": events,
+        }
+
+    def _on_frame_debugger_frame(self, payload):
+        payload = _compact_frame_debugger_payload(bytes(payload))
+        with self._frame_debugger_cond:
+            self._frame_debugger_frames.append(payload)
+            self._frame_debugger_cond.notify_all()
 
     # ------------------------------------------------------------ close
 

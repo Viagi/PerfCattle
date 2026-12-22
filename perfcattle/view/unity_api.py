@@ -253,6 +253,17 @@ def unitySnapshot():
     return result
 
 
+@unity_api.route("/apm/unity/frame-debugger/capture", methods=["post", "get"])
+def unityFrameDebuggerCapture():
+    """Capture Unity FrameDebugger player messages into the current report."""
+    try:
+        timeout = float(_arg("timeout", 10))
+        return unity_capture.frame_debugger_capture(timeout=timeout)
+    except Exception as e:
+        logger.exception(e)
+        return {"status": 0, "msg": str(e)}
+
+
 @unity_api.route("/apm/unity/stop", methods=["post", "get"])
 def unityStop():
     """stop the Unity capture and finish the streamed files"""
