@@ -146,6 +146,7 @@ target in ['cpu','memory','memory_detail','network','fps','battery','gpu']
 * **API收集性能数据:** 支持python、API收集性能数据，帮助用户轻松集成在CI/CD流程。
 * **Unity 采集:** 在 APM 会话中同时录制 Unity Profiler / MemoryProfiler 原始数据；优先使用工程内脚本，未集成时自动回退到 PlayerConnection 协议（已验证 Unity 2022.3，无需改游戏）。原始文件归档在 `report/<scene>/unity/`，测试报告页导出时会与性能数据、离线 JSON 一起打包。
 * **Unity Profiler 离线 JSON:** 导出报告时自动把 `profiler.raw` 转成 JSON（帧耗时、线程耗时、热点 marker、GC 分配、最慢帧调用树），无 Unity 环境也能分析。
+* **Unity FrameDebugger 一键捕获:** 直接通过 PlayerConnection 协议捕获当前 Unity 设备帧，无需 Unity Editor 或 Wireshark。采集事件列表和逐事件详情（Shader/Pass、Mesh、顶点/索引数、渲染目标、混合/深度/光栅状态、Shader 属性、关键字和纹理），自动对齐实时跳变的 frame hash、剥离大体积预览像素，并将 `frame_debugger_*.frame-debugger.raw` / `.json` 写入场景报告的 `unity/` 目录，随报告 ZIP 导出供离线分析和 AI 使用。
 * **对比报告导出:** 对比页可导出 ZIP，内含 `compare.xls` / `compare.json` 对比汇总，以及每份报告的原始 Excel、元信息、Unity Profiler 离线 JSON、`.raw` / `.snapshot` 二进制文件。
 * **对比报告 HTML 导出:** 对比页的「导出 HTML」生成一份自包含的 `compare_<app>_<time>.html`，摘要表与全部曲线数据内嵌在文件里，用浏览器直接打开即可离线查看，不需要运行 PerfCattle；字段与对比页/导出包一致。
 * **Deep Profiler / Profiler Modules:** 像 Unity Profiler 一样勾选要采集的 Module，并支持 Deep Profiler 开关；协议模式下可在采集中热切换（Deep Profiler 需构建时开启 Deep Profiling Support）。
