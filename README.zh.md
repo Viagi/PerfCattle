@@ -17,9 +17,11 @@
 
 ## 🔎简介
 
-性能牛（PerfCattle）是一个可以实时收集Android/iOS性能数据的web工具。
+性能牛（PerfCattle）是一款面向 Android / iOS 的实时性能采集与分析 Web 工具。无需 ROOT 或越狱，连接设备即可使用。
 
-快速定位分析性能问题，提升应用的性能和品质。无需ROOT/越狱，即插即用。
+区别于传统性能工具主要停留在系统层面的 CPU、内存、FPS 等指标，性能牛还能深入 Unity 运行时：直接解析 Profiler / MemoryProfiler 数据，并支持一键捕获 FrameDebugger 当前帧，记录帧耗时、线程耗时、热点函数、Draw Call、渲染事件、Shader/Pass、网格与渲染状态等完整信息。
+
+帮助开发者快速定位 CPU、GPU 及渲染管线中的深层性能瓶颈，用数据驱动优化决策，持续提升应用的性能与品质。
 
 ![PerfCattle](perfcattle/static/image/readme/home.png)
 

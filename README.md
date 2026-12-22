@@ -18,9 +18,11 @@
 
 ## 🔎Preview
 
-PerfCattle (性能牛) - Real-time collection tool for Android/iOS performance data.
+PerfCattle (性能牛) is a real-time performance collection and analysis web tool for Android and iOS. No ROOT or jailbreak is required — connect a device and start profiling.
 
-Quickly locate and analyze performance issues to improve application performance and quality. No need for ROOT/jailbreak, plug and play.
+Unlike traditional tools that focus mainly on system-level CPU, memory and FPS metrics, PerfCattle goes deeper into the Unity runtime: it parses Profiler / MemoryProfiler data directly and supports one-click FrameDebugger capture of the current frame, recording frame and thread timings, hotspots, Draw Calls, render events, Shader/Pass information, meshes and render state.
+
+It helps developers quickly pinpoint deep CPU, GPU and rendering-pipeline bottlenecks, and make data-driven decisions to improve application performance and quality.
 
 ![PerfCattle](perfcattle/static/image/readme/home.png)
 
