@@ -165,11 +165,10 @@ target in ['cpu','memory','memory_detail','network','fps','battery','gpu']
 
 ## 💕感谢
 
-- https://github.com/alibaba/taobao-iphone-device
-- https://github.com/Genymobile/scrcpy
+- https://github.com/smart-test-ti/SoloX
 
 ## 联系
 
-关注公众号，直接发私信，作者看到就回复
+微信扫码联系作者
 
-<img src="./perfcattle/static/image/communicate.png" alt="PerfCattle" width="300">
+<img src="./perfcattle/static/image/communicate.png" alt="微信联系" width="300">

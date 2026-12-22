@@ -172,5 +172,10 @@ target in ['cpu','memory','memory_detail','network','fps','battery','gpu']
 
 ## 💕Thanks
 
-- https://github.com/alibaba/taobao-iphone-device
-- https://github.com/Genymobile/scrcpy
+- https://github.com/smart-test-ti/SoloX
+
+## 💬Contact
+
+Scan the WeChat QR code to contact the author.
+
+<img src="./perfcattle/static/image/communicate.png" alt="WeChat Contact" width="300">
